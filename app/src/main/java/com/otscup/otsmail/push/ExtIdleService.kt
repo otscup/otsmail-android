@@ -128,17 +128,22 @@ object ExtIdleManager {
                 )
                 if (mode != MODE_IDLE) {
                     ExtIdleService.stop(app)
+                    ExtBackgroundSync.cancel(app)
                 } else if (accounts == null) {
                     // 弱网拿不到账户列表：仍然启动服务，让它自己退避重试并在网络恢复时直接连上；
                     // 绝不能因为一次接口失败就停掉提醒（P3）
                     Log.w(TAG, "账户列表暂时取不到（弱网/服务端不可达），先启动 IDLE 服务等它重试")
                     ExtIdleService.start(app)
+                    ExtBackgroundSync.schedule(app)
                 } else if (accounts.isNotEmpty()) {
                     ExtIdleService.start(app)
+                    // 不支持 IMAP IDLE 的服务器改由 WorkManager 周期兜底（有网才跑、失败退避）
+                    ExtBackgroundSync.schedule(app)
                 } else {
                     // 服务端明确返回「没有账户」：这才是真的不需要常驻连接
                     Log.i(TAG, "没有已绑定的外部账户，不启动 IDLE 服务")
                     ExtIdleService.stop(app)
+                    ExtBackgroundSync.cancel(app)
                 }
             } finally {
                 deciding = false
@@ -196,13 +201,19 @@ object ExtIdleManager {
     fun onAccountsChanged(context: Context) {
         val app = context.applicationContext
         // 用户选「关闭第三方邮件提醒」时服务本就不该在跑，别为一个对齐请求把它拉起来闪一条通知
-        if (currentMode(app) != MODE_IDLE) return
+        if (currentMode(app) != MODE_IDLE) {
+            ExtBackgroundSync.cancel(app)
+            return
+        }
         // 配额未重置时不能 startForegroundService：服务会在 onCreate 里直接 stopSelf，
         // 触发系统「did not call startForeground」异常
         if (quotaBlocked(app)) {
             Log.i(TAG, "dataSync 配额未重置，跳过账户对齐（明天恢复）")
+            // 常驻服务起不来，至少让 WorkManager 兜住后台同步
+            ExtBackgroundSync.schedule(app)
             return
         }
+        ExtBackgroundSync.schedule(app)
         val intent = Intent(app, ExtIdleService::class.java).setAction(ExtIdleService.ACTION_ACCOUNTS_CHANGED)
         runCatching { ContextCompat.startForegroundService(app, intent) }
             .onFailure { Log.w(TAG, "通知 IDLE 服务对齐账户失败：${it.message}") }
@@ -224,10 +235,10 @@ class ExtIdleService : Service() {
         private const val NOTIF_ID = 9001
         /** 绑定/解绑/手动刷新后由 App 主动触发，替代原来每分钟一次的账户轮询 */
         internal const val ACTION_ACCOUNTS_CHANGED = "com.otscup.otsmail.ext.ACCOUNTS_CHANGED"
-        // 每 60 秒重发一次 IDLE（RFC 只要求 < 29 分钟）。周期结束在同一连接上查一次 STATUS UIDNEXT：
-        // 会推 EXISTS 的服务器仍然秒级；QQ 这类只回 `+ idling` 不推的，最长 1 分钟也能发现新邮件。
-        private const val IDLE_CYCLE_MS = 60 * 1000L
-        private const val POLL_FALLBACK_MS = 15 * 60 * 1000L // 服务器不支持 IDLE 时的轮询间隔
+        // 每 5 分钟重发一次 IDLE（RFC 只要求 < 29 分钟）。周期结束在同一连接上查一次 STATUS UIDNEXT：
+        // 会推 EXISTS 的服务器仍然秒级；QQ 这类只回 `+ idling` 不推的，最长 5 分钟发现新邮件。
+        // 60 秒周期会让每账户每小时产生 60 次 IDLE 往返 + 看门狗请求，是当前最贵的常驻耗电项。
+        private const val IDLE_CYCLE_MS = 5 * 60 * 1000L
         private const val DOZE_RETRY_MS = 60 * 1000L
         private const val BACKOFF_BASE_MS = 5_000L
         private const val BACKOFF_MAX_MS = 10 * 60 * 1000L
@@ -564,11 +575,12 @@ class ExtIdleService : Service() {
                 attempt = 0
 
                 if (!box.idle) {
-                    // 服务器没在 CAPABILITY 里给 IDLE：保持同一条已登录连接，按 15 分钟轮询
-                    Log.i(TAG, "ext=$extId 不支持 IDLE，降级为 15 分钟轮询")
-                    syncAndNotify(extId)
-                    delay(POLL_FALLBACK_MS)
-                    continue
+                    // 服务器没在 CAPABILITY 里给 IDLE：不再在常驻服务里每 15 分钟轮询，
+                    // 交给 WorkManager 周期同步（有网约束 + 失败退避），连接随即关闭省电。
+                    Log.i(TAG, "ext=$extId 不支持 IDLE，改由 WorkManager 周期同步")
+                    ExtBackgroundSync.schedule(applicationContext)
+                    ExtBackgroundSync.syncNow(applicationContext)
+                    return
                 }
 
                 Log.i(TAG, "IDLE 已挂上 ext=$extId host=$host:$port")

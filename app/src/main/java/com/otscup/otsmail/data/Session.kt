@@ -158,6 +158,10 @@ class Session(context: Context) {
             .onFailure { Log.w(TAG, "清理第三方邮箱本地数据失败：${it.message}") }
         // 第三方同步的节流时间与按账户记的失败计数也属于上一个账号
         runCatching { ExtSync.clearLocalState(appContext) }
+        // 后台周期同步/离线发件箱都属于上一个账号，退出后不再以旧身份排队
+        runCatching { com.otscup.otsmail.push.ExtBackgroundSync.cancel(appContext) }
+        runCatching { Outbox.clearAll(appContext) }
+        runCatching { OutboxScheduler.cancel(appContext) }
         // 邮件附件预览缓存（cacheDir/att）属于上一会话；用户主动下载到「下载」目录的文件不动
         runCatching { java.io.File(appContext.cacheDir, "att").deleteRecursively() }
     }

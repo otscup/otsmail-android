@@ -90,6 +90,9 @@ import com.otscup.otsmail.data.AiConsent
 import com.otscup.otsmail.data.Api
 import com.otscup.otsmail.data.Draft
 import com.otscup.otsmail.data.Drafts
+import com.otscup.otsmail.data.Outbox
+import com.otscup.otsmail.data.OutboxMail
+import com.otscup.otsmail.data.OutboxScheduler
 import com.otscup.otsmail.data.ExtSend
 import com.otscup.otsmail.data.aiErrorText
 import com.otscup.otsmail.data.MailCache
@@ -178,6 +181,8 @@ fun ComposeScreen(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var sendFailed by remember { mutableStateOf(false) }
+    /** 已转入离线发件箱：页面给出明确提示，不再显示红色失败 */
+    var queuedOk by remember { mutableStateOf(false) }
     var draftSaved by remember { mutableStateOf(false) }
     var restoreNote by remember { mutableStateOf("") }
     var touched by remember { mutableStateOf(initialBody.isNotBlank()) }
@@ -311,7 +316,7 @@ fun ComposeScreen(
 
     /** 当前输入 → 草稿；空内容不落盘（顺手删掉旧草稿）。文件读写都在 IO 线程。 */
     suspend fun persist(force: Boolean = false): Boolean {
-        if (sentOk || scheduledOk) return false
+        if (sentOk || scheduledOk || queuedOk) return false
         // 草稿还没加载完就别写：否则空内容会把正在恢复的草稿覆盖掉
         if (!draftLoaded) return false
         if (!touched && !force) return false
@@ -423,6 +428,30 @@ fun ComposeScreen(
                 withContext(Dispatchers.IO) { Drafts.delete(ctx, p.draftId) }
                 MailSync.changed()
             }
+    }
+
+    /** 断网/发送时网络中断：落入离线发件箱，附件单独加密落文件，索引只存引用。 */
+    suspend fun enqueueOutbox(p: PendingEmail): Boolean = withContext(Dispatchers.IO) {
+        val item = OutboxMail(
+            id = UUID.randomUUID().toString(),
+            accountId = p.accountId,
+            extId = p.extId,
+            extAddress = p.extAddress,
+            to = p.to,
+            cc = p.cc,
+            bcc = p.bcc,
+            subject = p.subject,
+            text = p.text,
+            html = p.html,
+            draftId = p.draftId,
+        )
+        val ok = Outbox.enqueue(ctx, item, p.attachments)
+        if (ok) {
+            // 内容已经在发件箱里，草稿留着只会出现两份
+            runCatching { Drafts.delete(ctx, p.draftId) }
+            OutboxScheduler.schedule(ctx)
+        }
+        ok
     }
 
     // 切后台（onStop）立即落盘一次，不等 800ms 防抖
@@ -683,17 +712,26 @@ fun ComposeScreen(
                 onFinished(true)
             }
             .onFailure { e ->
-                // 失败不清空输入：立刻把当前内容落盘，并给出重试入口
-                touched = true
-                val saved = persist(force = true)
-                draftSaved = saved
-                sendFailed = true
+                // 网络类失败：内容转入离线发件箱，联网后由 WorkManager 自动重发
+                if (Outbox.isRetryable(e) && enqueueOutbox(p)) {
+                    touched = true
+                    queuedOk = true
+                    sendFailed = false
+                    error = ""
+                    draftSaved = false
+                } else {
+                    // 失败不清空输入：立刻把当前内容落盘，并给出重试入口
+                    touched = true
+                    val saved = persist(force = true)
+                    draftSaved = saved
+                    sendFailed = true
+                    // 401 的 friendlyError 是空串：这时只显示"发送失败"，交给全局登录失效横幅说明原因
+                    val reason = friendlyError(e)
+                    error = if (reason.isEmpty()) "发送失败" else "发送失败：$reason"
+                }
                 pendingSend = null
                 pendingLeft = 0
                 busy = false
-                // 401 的 friendlyError 是空串：这时只显示"发送失败"，交给全局登录失效横幅说明原因
-                val reason = friendlyError(e)
-                error = if (reason.isEmpty()) "发送失败" else "发送失败：$reason"
             }
         delivering = false
     }
@@ -803,14 +841,29 @@ fun ComposeScreen(
     }
 
     fun send() {
-        if (busy) return
+        if (busy || queuedOk) return
         val p = collectedSend() ?: return
         busy = true
         error = ""
         sendFailed = false
+        queuedOk = false
         // 先落草稿再进撤销窗口：8 秒内进程被杀，重进还能从草稿接回来，不是静默丢失
         persistScope.launch {
             persist(force = true)
+            // 已经明确离线：不必等一次必然超时的请求，直接入队
+            if (!Outbox.isNetworkAvailable(ctx)) {
+                touched = true
+                if (enqueueOutbox(p)) {
+                    queuedOk = true
+                    draftSaved = false
+                } else {
+                    error = "存入发件箱失败，内容仍在草稿里"
+                    sendFailed = true
+                    draftSaved = true
+                }
+                busy = false
+                return@launch
+            }
             queueSend(p)
         }
     }
@@ -984,6 +1037,14 @@ fun ComposeScreen(
                 "已存草稿，可稍后重试",
                 style = t.footnote,
                 color = c.label2,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+            )
+        }
+        if (queuedOk) {
+            Text(
+                "已存入发件箱，恢复网络后自动发送",
+                style = t.footnote,
+                color = c.blue,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
             )
         }

@@ -60,8 +60,8 @@ android {
         return major * 10000 + minor * 100 + patch
     }
 
-    // 最后一个正式 tag 是 v0.3.14；下一个正式版是 0.3.15，发新 tag 后这里改成再下一个。
-    val nextReleaseName = "0.3.15"
+    // 最后一个正式 tag 是 v0.3.15；下一个正式版是 0.3.16，发新 tag 后这里改成再下一个。
+    val nextReleaseName = "0.3.16"
 
     val releaseVersionName = (project.findProperty("versionName") as String?)
         ?.removePrefix("v")
@@ -159,7 +159,8 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.compose.material:material-icons-extended")
-    implementation("androidx.compose.ui:ui-tooling-preview")
+    // @Preview 只在开发期用，release 不需要打进依赖
+    debugImplementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.activity:activity-compose:1.9.3")
     // Custom Tabs：OIDC 授权页放到 Chrome，WebAuthn（通行密钥）才可能被调起
     implementation("androidx.browser:browser:1.8.0")
@@ -174,6 +175,8 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+    // 后台同步 / 离线发件箱：网络约束 + 指数退避 + 唯一任务（不重复排队）
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
     // FCM：版本交给 BOM 管理
     implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
     implementation("com.google.firebase:firebase-messaging")

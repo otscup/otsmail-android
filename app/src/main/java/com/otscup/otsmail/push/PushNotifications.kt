@@ -290,7 +290,56 @@ object PushNotifications {
         builder.addAction(replyAction)
 
         runCatching { nm.notify(notificationId(emailId), builder.build()) }
+        updateGroupSummary(context, nm, group, senderLine)
     }
+
+    /**
+     * 同发件人一组合并：Android 只有发过 setGroupSummary 的组才会折叠。
+     * 组内只剩 1 条时取消 summary，避免留下“1 封来自 xx”的僵尸条目。
+     */
+    private fun updateGroupSummary(
+        context: Context,
+        nm: NotificationManager,
+        group: String,
+        label: String,
+        tag: String? = null,
+    ) {
+        val active = nm.activeNotifications.count {
+            it.tag == tag && it.notification.group == group &&
+                (it.notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0
+        }
+        val summaryTag = "${tag.orEmpty()}|summary|$group"
+        if (active <= 1) {
+            runCatching { nm.cancel(summaryTag, SUMMARY_ID) }
+            return
+        }
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pending = PendingIntent.getActivity(
+            context,
+            summaryTag.hashCode(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val summary = Notification.Builder(context, PushSettings.channelId(context))
+            .setSmallIcon(R.drawable.ic_notif_at)
+            .setColor(0xFF2F6FED.toInt())
+            .setContentTitle("$active 封来自 $label")
+            .setContentText("点击查看收件箱")
+            .setGroup(group)
+            .setGroupSummary(true)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            // 摘要只做折叠容器，提醒交给组内子通知
+            .setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)
+            .setShowWhen(false)
+            .setContentIntent(pending)
+            .build()
+        runCatching { nm.notify(summaryTag, SUMMARY_ID, summary) }
+    }
+
+    private const val SUMMARY_ID = 1
 
     /** 设置层面的拦截原因；null = 可以发。外部邮箱多一道自己的开关。 */
     private fun blockedReason(context: Context, from: String, ext: Boolean): String? = when {
@@ -363,6 +412,7 @@ object PushNotifications {
         code?.let { builder.addAction(copyCodeAction(context, localId, it, ext = true)) }
 
         runCatching { nm.notify(EXT_TAG, notificationId(localId), builder.build()) }
+        updateGroupSummary(context, nm, group, senderLine, tag = EXT_TAG)
     }
 
     /** 外部邮箱通知的 tag：槽位与 otsmail 邮件分开 */

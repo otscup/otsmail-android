@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 列表快照：按（账号, mailbox/分类, 关键词）聚成一个 key。
@@ -29,6 +30,9 @@ class ListSnapshot(val key: String, val accountId: Long) {
     var loading by mutableStateOf(false)      // 只有真正没有缓存的首屏才 true
     var loadingMore by mutableStateOf(false)
     var error by mutableStateOf("")
+    /** 上一页失败的位置：同一页 30 秒内不重复请求，避免触底事件把失败请求连发 */
+    var loadMoreFailedPage by mutableStateOf(-1)
+    var loadMoreRetryAt by mutableStateOf(0L)
     var scrollIndex by mutableStateOf(0)
     var scrollOffset by mutableStateOf(0)
     /** 已应用过的 MailSync 版本；用于判断「详情里改过东西，回来要静默刷新」。 */
@@ -51,25 +55,28 @@ object MailCache {
     const val DETAIL_TTL = 10 * 60 * 1000L
 
     /*
-     * 长期保留（中间档）：
-     * - 用户打开过的正文留 14 天：够覆盖一次离线出差/度假，同时把明文正文的落盘窗口
-     *   从 90 天压到两周（这里是明文 SQLite，缩短保留期是成本最低的收敛手段）；
-     * - 没打开过的正文（未来若做正文预取）只留 1 小时，只当热缓存；
-     * - 每个列表快照留最近 20 页 × 20 封 = 400 行（服务端 size 固定 20）；
-     * - 字节上限按 JSON 长度估算：列表 24MB、正文 32MB。超限先清没打开过的旧正文，再清旧索引页。
-     * 400 的理由：约 20 页 ≈ 正常用户半个月的收件量，再往上翻还能从服务端取；
-     * 24MB ≈ 400 行 × 约 60KB 的头部 JSON，留一倍余量给多账号多分类快照。
+     * 淘汰策略：按容量（字节预算），不按天数删正文。
+     * 理由：离线可读优先——用户 7 天没点开的信，很可能正是出差途中要离线看的那封，
+     * 按天数删会直接删掉；容量上限能兜住无限增长，又不会误伤。
+     * - 列表：每个快照留最近 20 页 × 20 封 = 400 行（服务端 size 固定 20），全库 24MB；
+     * - 正文：全库 32MB；超限先清「没打开过」的（预取热缓存，可重新回源），
+     *   再按最旧淘汰打开过的。detail 表只存 otsmail 服务端邮件，删掉后仍可用 Api.detail 回源；
+     *   第三方邮件（仅本机存在、服务器可能已删除）在独立的 otsmail_ext.db，不参与这里的淘汰。
+     * [OPENED_KEEP] 只是「是否回源刷新」的新鲜度，不再作为删除条件。
      */
     const val OPENED_KEEP = 7L * 24 * 60 * 60 * 1000
-    private const val UNOPENED_KEEP = 60L * 60 * 1000
     const val RETAIN_ROWS_PER_LIST = 400
     private const val LIST_BUDGET_BYTES = 24L * 1024 * 1024
     private const val DETAIL_BUDGET_BYTES = 32L * 1024 * 1024
+    /** 搜索索引条数上限（search_doc 与 mail_fts 一一对应），超限按最旧淘汰。 */
+    private const val SEARCH_MAX_DOCS = 5000
 
     private var db: CacheDb? = null
-    private val lists = HashMap<String, ListSnapshot>()
-    private val details = HashMap<Long, DetailEntry>()
+    // 内存 map 会被 UI 线程读、IO 线程写：用并发容器 + memoryLock 保护组合操作
+    private val lists = ConcurrentHashMap<String, ListSnapshot>()
+    private val details = ConcurrentHashMap<Long, DetailEntry>()
     private val translations = LinkedHashMap<Long, String>()
+    private val memoryLock = Any()
 
     /*
      * 内存上限：磁盘有字节预算，内存也需要一条硬线，否则长会话（反复搜索 + 连续读长正文）
@@ -91,6 +98,8 @@ object MailCache {
      * 写入事务与计数更新都在同一个锁里，防止两路并发写把总数算坏。
      */
     private val bytesLock = Any()
+    /** FTS 回填/查询的串行锁：避免回填事务与搜索读到半张表。 */
+    private val ftsLock = Any()
     private var listBytes = -1L
     private var detailBytes = -1L
 
@@ -115,28 +124,80 @@ object MailCache {
 
     /** 正文内存上限：超了就从最久没写入的开始丢，磁盘副本还在。 */
     private fun evictDetailsIfNeeded() {
-        if (details.size <= MAX_DETAIL_ENTRIES) return
-        details.entries.sortedBy { it.value.at }
-            .take(details.size - MAX_DETAIL_ENTRIES)
-            .forEach { details.remove(it.key) }
+        synchronized(memoryLock) {
+            if (details.size <= MAX_DETAIL_ENTRIES) return
+            details.entries.sortedBy { it.value.at }
+                .take(details.size - MAX_DETAIL_ENTRIES)
+                .forEach { details.remove(it.key) }
+        }
     }
 
     fun init(context: Context) {
-        if (db == null) db = CacheDb(context.applicationContext)
+        if (db == null) {
+            db = CacheDb(context.applicationContext)
+            // 老库升级到 v5 时 FTS 表是空的：后台一次性回填，不阻塞首屏。
+            val handle = db
+            ioScope.launch { runCatching { ensureFtsIndex(handle ?: return@launch) } }
+        }
+    }
+
+    /**
+     * FTS 回填：只在 cache_meta 没打过标记时执行一次。
+     * 老版本只存了 detail/list_row，没有单独的纯文本列，所以这里按现有缓存重建索引；
+     * 之后 savePage / saveDetail 都会增量维护，不再全表扫描。
+     */
+    private fun ensureFtsIndex(handle: CacheDb) {
+        val w = handle.writableDatabase
+        synchronized(ftsLock) {
+            val done = w.rawQuery("SELECT v FROM cache_meta WHERE k='fts_v1'", null).use { c ->
+                c.moveToFirst() && c.getString(0) == "1"
+            }
+            if (done) return
+            w.beginTransaction()
+            try {
+                w.delete("mail_fts", null, null)
+                w.delete("search_doc", null, null)
+                w.query("detail", arrayOf("json"), null, null, null, null, null).use { c ->
+                    while (c.moveToNext()) {
+                        val d = runCatching { parseDetail(JSONObject(c.getString(0))) }.getOrNull() ?: continue
+                        writeSearchDoc(w, d.emailId, d.subject, senderOf(d.name, d.from), "", d.content)
+                    }
+                }
+                w.query(
+                    "list_row", arrayOf("email_id", "json"), null, null, null, null,
+                    "page ASC, pos ASC",
+                ).use { c ->
+                    val seen = HashSet<Long>()
+                    while (c.moveToNext()) {
+                        val id = c.getLong(0)
+                        if (!seen.add(id)) continue
+                        val m = runCatching { parseItem(JSONObject(c.getString(1))) }.getOrNull() ?: continue
+                        writeSearchDoc(w, m.emailId, m.subject, senderOf(m.name, m.from), m.text, "")
+                    }
+                }
+                w.execSQL("INSERT OR REPLACE INTO cache_meta(k,v) VALUES('fts_v1','1')")
+                trimSearchDocs(w)
+                w.setTransactionSuccessful()
+            } finally {
+                w.endTransaction()
+            }
+        }
     }
 
     fun list(key: String, accountId: Long): ListSnapshot {
-        lists[key]?.let {
-            it.lastUsedAt = System.currentTimeMillis()
-            return it
-        }
-        // 超出上限先淘汰最久没用过的快照；被淘汰的数据仍在 SQLite，回来时重新读盘
-        if (lists.size >= MAX_LIST_SNAPSHOTS) {
-            lists.entries.minByOrNull { it.value.lastUsedAt }?.let { lists.remove(it.key) }
-        }
-        return ListSnapshot(key, accountId).also {
-            it.lastUsedAt = System.currentTimeMillis()
-            lists[key] = it
+        synchronized(memoryLock) {
+            lists[key]?.let {
+                it.lastUsedAt = System.currentTimeMillis()
+                return it
+            }
+            // 超出上限先淘汰最久没用过的快照；被淘汰的数据仍在 SQLite，回来时重新读盘
+            if (lists.size >= MAX_LIST_SNAPSHOTS) {
+                lists.entries.minByOrNull { it.value.lastUsedAt }?.let { lists.remove(it.key) }
+            }
+            return ListSnapshot(key, accountId).also {
+                it.lastUsedAt = System.currentTimeMillis()
+                lists[key] = it
+            }
         }
     }
 
@@ -145,13 +206,17 @@ object MailCache {
      * 当前正在看的空关键词快照（key 以 "|kw:" 结尾）不受影响。
      */
     fun dropKeywordSnapshots() {
-        lists.keys.filter { it.substringAfter("|kw:", "").isNotEmpty() }.forEach { lists.remove(it) }
+        synchronized(memoryLock) {
+            lists.keys.filter { it.substringAfter("|kw:", "").isNotEmpty() }.forEach { lists.remove(it) }
+        }
     }
 
     /** 从任意已加载快照里找一行：详情页一进来就能先用列表里的标题/发件人占位。 */
     fun findItem(emailId: Long): MailItem? {
-        for (snap in lists.values) {
-            val hit = snap.items.firstOrNull { it.emailId == emailId }
+        // ConcurrentHashMap 的 values 迭代是弱一致的；items 是 Compose 状态列表，
+        // 先快照再查，避免 IO 线程 addAll 时遍历到半更新状态。
+        for (snap in lists.values.toList()) {
+            val hit = snap.items.toList().firstOrNull { it.emailId == emailId }
             if (hit != null) return hit
         }
         return null
@@ -161,17 +226,20 @@ object MailCache {
     fun peekList(key: String): ListSnapshot? = lists[key]
 
     /** 翻译结果按 emailId 留在内存里：切「原文/译文」不重新请求接口。 */
-    fun translation(emailId: Long): String? = translations[emailId]
+    fun translation(emailId: Long): String? = synchronized(memoryLock) { translations[emailId] }
 
     fun putTranslation(emailId: Long, html: String) {
-        if (!translations.containsKey(emailId) && translations.size >= MAX_TRANSLATIONS) {
-            translations.keys.firstOrNull()?.let { translations.remove(it) }
+        synchronized(memoryLock) {
+            // LinkedHashMap 按插入顺序淘汰最旧的一条；加锁保证 LRU 顺序不被并发写打乱
+            if (!translations.containsKey(emailId) && translations.size >= MAX_TRANSLATIONS) {
+                translations.keys.firstOrNull()?.let { translations.remove(it) }
+            }
+            translations[emailId] = html
         }
-        translations[emailId] = html
     }
 
     fun clearTranslation(emailId: Long) {
-        translations.remove(emailId)
+        synchronized(memoryLock) { translations.remove(emailId) }
     }
 
     // ---------------- 详情 ----------------
@@ -227,7 +295,17 @@ object MailCache {
                     }
                     w.insertWithOnConflict("detail", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
                     detailBytes += newBytes - oldBytes
-                    trimDetails(w, now)
+                    // 正文 HTML 入库时同步抽取纯文本进 FTS，标签不进索引
+                    writeSearchDoc(
+                        w,
+                        mail.emailId,
+                        mail.subject,
+                        senderOf(mail.name, mail.from),
+                        "",
+                        VerificationCode.plainText(mail.content),
+                    )
+                    trimDetails(w)
+                    trimSearchDocs(w)
                     w.setTransactionSuccessful()
                 } finally {
                     w.endTransaction()
@@ -311,8 +389,11 @@ object MailCache {
                         if (w.insertWithOnConflict("list_row", null, cv, SQLiteDatabase.CONFLICT_IGNORE) != -1L) {
                             added += bytes
                         }
+                        // 列表页只补主题/发件人/摘要；正文由 saveDetail 写入后保留
+                        writeSearchDoc(w, m.emailId, m.subject, senderOf(m.name, m.from), m.text, "")
                     }
                     listBytes += added - removed
+                    trimSearchDocs(w)
                     // 清理放在写 meta 之前：trim 可能会把本 key 的页码收窄，meta 要写收窄后的值
                     trimLists(w, snap)
                     val meta = ContentValues().apply {
@@ -378,6 +459,119 @@ object MailCache {
             h.writableDatabase.insertWithOnConflict("list_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         }
     }
+
+    // ---------------- 本地全文搜索 ----------------
+
+    /**
+     * 本地搜索：主题、发件人、摘要、正文纯文本。
+     *
+     * 查询顺序：短语匹配（避免「发票」命中「发货说明」）→ 含 CJK 且短语无结果时退回单字 AND。
+     * 索引只覆盖已缓存内容；没有命中时由界面回落到服务端搜索。
+     */
+    suspend fun search(keyword: String, limit: Int = 60): List<MailItem> = withContext(Dispatchers.IO) {
+        val kw = keyword.trim()
+        if (kw.isBlank()) return@withContext emptyList()
+        val h = db ?: return@withContext emptyList()
+        val w = h.readableDatabase
+        synchronized(ftsLock) {
+            var q = SearchText.matchPhrase(kw)
+            var ids = queryFtsIds(w, q, limit)
+            if (ids.isEmpty() && SearchText.hasCjk(kw)) {
+                q = SearchText.matchAnd(kw)
+                ids = queryFtsIds(w, q, limit)
+            }
+            ids.mapNotNull { id -> cachedItem(w, id) }
+        }
+    }
+
+    private fun queryFtsIds(w: SQLiteDatabase, match: String, limit: Int): List<Long> {
+        if (match.isBlank()) return emptyList()
+        val out = ArrayList<Long>()
+        runCatching {
+            w.rawQuery(
+                "SELECT search_doc.email_id FROM mail_fts " +
+                    "JOIN search_doc ON search_doc.email_id = mail_fts.rowid " +
+                    "WHERE mail_fts MATCH ? ORDER BY search_doc.updated_at DESC LIMIT ?",
+                arrayOf(match, limit.toString()),
+            ).use { c -> while (c.moveToNext()) out.add(c.getLong(0)) }
+        }
+        return out
+    }
+
+    /** 命中 id 优先还原成列表行（保留未读/星标/归属），没有列表行时用详情合成一条。 */
+    private fun cachedItem(w: SQLiteDatabase, emailId: Long): MailItem? {
+        w.query("list_row", arrayOf("json"), "email_id=?", arrayOf(emailId.toString()), null, null, null, "1")
+            .use { c ->
+                if (c.moveToNext()) {
+                    return runCatching { parseItem(JSONObject(c.getString(0))) }.getOrNull()
+                }
+            }
+        val doc = w.query(
+            "search_doc", arrayOf("snippet"), "email_id=?", arrayOf(emailId.toString()), null, null, null, "1",
+        ).use { c -> if (c.moveToNext()) c.getString(0) else "" }
+        w.query("detail", arrayOf("json"), "email_id=?", arrayOf(emailId.toString()), null, null, null, "1")
+            .use { c ->
+                if (!c.moveToNext()) return null
+                val d = runCatching { parseDetail(JSONObject(c.getString(0))) }.getOrNull() ?: return null
+                return MailItem(
+                    emailId = d.emailId,
+                    from = d.from,
+                    name = d.name,
+                    subject = d.subject,
+                    text = doc.ifBlank { VerificationCode.plainText(d.content).take(120) },
+                    time = d.time,
+                    unread = d.unread,
+                    starred = d.starred,
+                    category = d.category,
+                    type = d.type,
+                    status = d.status,
+                    recipient = d.recipient.firstOrNull().orEmpty(),
+                )
+            }
+    }
+
+    /** 写一条搜索文档并同步 FTS；正文只在从详情写入时更新，列表页不会把已有正文冲掉。 */
+    private fun writeSearchDoc(
+        w: SQLiteDatabase,
+        emailId: Long,
+        subject: String,
+        sender: String,
+        snippet: String,
+        body: String,
+    ) {
+        val old = w.query(
+            "search_doc", arrayOf("subject", "sender", "snippet", "body"),
+            "email_id=?", arrayOf(emailId.toString()), null, null, null, "1",
+        ).use { c ->
+            if (c.moveToNext()) listOf(c.getString(0), c.getString(1), c.getString(2), c.getString(3)) else null
+        }
+        val nextBody = if (body.isNotBlank()) body else old?.getOrNull(3).orEmpty()
+        val next = listOf(subject, sender, snippet, nextBody)
+        if (old != null && old == next) return
+        val cv = ContentValues().apply {
+            put("email_id", emailId)
+            put("subject", subject)
+            put("sender", sender)
+            put("snippet", snippet)
+            put("body", nextBody)
+            put("updated_at", System.currentTimeMillis())
+        }
+        w.insertWithOnConflict("search_doc", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        w.delete("mail_fts", "rowid=?", arrayOf(emailId.toString()))
+        w.execSQL(
+            "INSERT INTO mail_fts(rowid, subject, sender, snippet, body) VALUES(?,?,?,?,?)",
+            arrayOf<Any>(
+                emailId,
+                SearchText.indexable(subject),
+                SearchText.indexable(sender),
+                SearchText.indexable(snippet),
+                SearchText.indexable(nextBody),
+            ),
+        )
+    }
+
+    private fun senderOf(name: String, from: String): String =
+        listOf(name.trim(), from.trim()).filter { it.isNotEmpty() }.joinToString(" ")
 
     // ---------------- 行更新 ----------------
 
@@ -508,15 +702,19 @@ object MailCache {
 
     /** 退出登录/切换用户：内存与磁盘全部清空，避免串号。 */
     suspend fun clearAll() {
-        lists.clear()
-        details.clear()
-        translations.clear()
+        synchronized(memoryLock) {
+            lists.clear()
+            details.clear()
+            translations.clear()
+        }
         withContext(Dispatchers.IO) {
             synchronized(bytesLock) {
                 val w = db?.writableDatabase ?: return@withContext
                 w.delete("list_row", null, null)
                 w.delete("list_meta", null, null)
                 w.delete("detail", null, null)
+                w.delete("search_doc", null, null)
+                w.delete("mail_fts", null, null)
                 listBytes = 0L
                 detailBytes = 0L
             }
@@ -525,9 +723,11 @@ object MailCache {
 
     /** 同步版本，给退出登录这种非协程上下文用（内存立刻清，磁盘交给 IO 线程）。 */
     fun wipe() {
-        lists.clear()
-        details.clear()
-        translations.clear()
+        synchronized(memoryLock) {
+            lists.clear()
+            details.clear()
+            translations.clear()
+        }
         val handle = db
         ioScope.launch {
             runCatching {
@@ -536,6 +736,8 @@ object MailCache {
                     w.delete("list_row", null, null)
                     w.delete("list_meta", null, null)
                     w.delete("detail", null, null)
+                    w.delete("search_doc", null, null)
+                    w.delete("mail_fts", null, null)
                     listBytes = 0L
                     detailBytes = 0L
                 }
@@ -634,33 +836,61 @@ object MailCache {
         w.rawQuery(sql, null).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
 
     /**
-     * 清理顺序（长期缓存的容量约束）：
-     * 1) 没打开过的旧正文（超过 1 小时）；
-     * 2) 打开过但超过 7 天（[OPENED_KEEP]）的正文；
-     * 3) 仍超字节上限时，先删没打开过的旧正文，再删打开过里最旧的（每次 20 条，留安全上限防死循环）。
+     * 正文清理：只按字节预算，不按天数。
+     * 1) 先清没打开过的（预取/热缓存，可重新回源）；
+     * 2) 仍超限时再删打开过里最旧的；
+     * detail 表只存服务端邮件，删掉后联网可回源；仅本地存在的第三方邮件在 ext 库，不在这里删。
+     * 正文被清时同步删掉对应的 search_doc 与 mail_fts 行，避免搜索索引只增不减；
+     * 该邮件的主题/发件人会随下一次列表页写入重新入索引（不含正文）。
      */
-    private fun trimDetails(w: SQLiteDatabase, now: Long) {
-        val unopenedWhere = "opened=0 AND updated_at<?"
-        val unopenedBytes = detailRowsBytes(w, "opened=0 AND updated_at<${now - UNOPENED_KEEP}")
-        w.delete("detail", unopenedWhere, arrayOf((now - UNOPENED_KEEP).toString()))
-        val expiredWhere = "updated_at<?"
-        val expiredBytes = detailRowsBytes(w, "updated_at<${now - OPENED_KEEP}")
-        w.delete("detail", expiredWhere, arrayOf((now - OPENED_KEEP).toString()))
-        detailBytes -= unopenedBytes + expiredBytes
+    private fun trimDetails(w: SQLiteDatabase) {
         var guard = 0
         while (detailBytes > DETAIL_BUDGET_BYTES && guard++ < 200) {
-            // 先清没打开过的旧正文；每轮只算这 20 条的实际占用，不再全表求和
-            val coldWhere = "email_id IN (SELECT email_id FROM detail WHERE opened=0 ORDER BY updated_at ASC LIMIT 20)"
-            val coldBytes = detailRowsBytes(w, coldWhere)
-            if (w.delete("detail", coldWhere, null) > 0) {
-                detailBytes -= coldBytes
+            val cold = w.rawQuery(
+                "SELECT email_id FROM detail WHERE opened=0 ORDER BY updated_at ASC LIMIT 20", null,
+            ).use { c -> buildList { while (c.moveToNext()) add(c.getLong(0)) } }
+            if (cold.isNotEmpty()) {
+                detailBytes -= detailRowsBytes(w, "email_id IN (${cold.joinToString(",")})")
+                w.delete("detail", "email_id IN (${cold.joinToString(",")})", null)
+                deleteSearchDocs(w, cold)
                 continue
             }
-            val oldestWhere = "email_id IN (SELECT email_id FROM detail ORDER BY updated_at ASC LIMIT 20)"
-            val oldestBytes = detailRowsBytes(w, oldestWhere)
-            if (w.delete("detail", oldestWhere, null) == 0) break
-            detailBytes -= oldestBytes
+            val oldest = w.rawQuery(
+                "SELECT email_id FROM detail ORDER BY updated_at ASC LIMIT 20", null,
+            ).use { c -> buildList { while (c.moveToNext()) add(c.getLong(0)) } }
+            if (oldest.isEmpty()) break
+            detailBytes -= detailRowsBytes(w, "email_id IN (${oldest.joinToString(",")})")
+            w.delete("detail", "email_id IN (${oldest.joinToString(",")})", null)
+            deleteSearchDocs(w, oldest)
         }
+    }
+
+    /**
+     * 搜索索引条数上限：search_doc / mail_fts 不随正文淘汰时曾无上限增长。
+     * 现在与正文淘汰联动（见 [trimDetails]），再给一条硬上限兜底：
+     * 超过 [SEARCH_MAX_DOCS] 时按 updated_at 最旧的先删，列表刷新会把标题重新索引回来。
+     */
+    private fun trimSearchDocs(w: SQLiteDatabase) {
+        var overflow = w.rawQuery("SELECT COUNT(*) FROM search_doc", null)
+            .use { c -> if (c.moveToFirst()) c.getInt(0) else 0 } - SEARCH_MAX_DOCS
+        var guard = 0
+        while (overflow > 0 && guard++ < 200) {
+            val victims = w.rawQuery(
+                "SELECT email_id FROM search_doc ORDER BY updated_at ASC LIMIT 200", null,
+            ).use { c -> buildList { while (c.moveToNext()) add(c.getLong(0)) } }
+            if (victims.isEmpty()) break
+            deleteSearchDocs(w, victims)
+            overflow -= victims.size
+        }
+    }
+
+    /** 删掉搜索文档与对应 FTS 行（rowid 就是 emailId）。 */
+    private fun deleteSearchDocs(w: SQLiteDatabase, ids: List<Long>) {
+        if (ids.isEmpty()) return
+        val marks = ids.joinToString(",") { "?" }
+        val args = ids.map { it.toString() }.toTypedArray()
+        w.delete("search_doc", "email_id IN ($marks)", args)
+        w.delete("mail_fts", "rowid IN ($marks)", args)
     }
 
     /**
@@ -709,7 +939,7 @@ object MailCache {
         }
     }
 
-    private class CacheDb(context: Context) : SQLiteOpenHelper(context, "otsmail_cache.db", null, 4) {
+    private class CacheDb(context: Context) : SQLiteOpenHelper(context, "otsmail_cache.db", null, 5) {
         override fun onCreate(db: SQLiteDatabase) {
             // 主键 (key, email_id)：同一封邮件在一个列表里只允许一行，翻页位移不会叠出重复行
             db.execSQL("CREATE TABLE list_row (key TEXT NOT NULL, email_id INTEGER NOT NULL, page INTEGER NOT NULL, pos INTEGER NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(key, email_id))")
@@ -718,6 +948,14 @@ object MailCache {
             // 新建库也要建全当前字段（opened/bytes 是 v3 引入的）：旧版 onCreate 少了这两列，
             // 全新安装第一次读磁盘正文就会报 no such column
             db.execSQL("CREATE TABLE detail (email_id INTEGER PRIMARY KEY, json TEXT NOT NULL, updated_at INTEGER NOT NULL, opened INTEGER NOT NULL DEFAULT 1, bytes INTEGER NOT NULL DEFAULT 0)")
+            createSearch(db)
+        }
+
+        /** 搜索文档与 FTS 索引：rowid 直接复用 emailId，省一层映射。 */
+        private fun createSearch(db: SQLiteDatabase) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS search_doc (email_id INTEGER PRIMARY KEY, subject TEXT NOT NULL DEFAULT '', sender TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0)")
+            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS mail_fts USING fts4(subject, sender, snippet, body, tokenize=unicode61)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS cache_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL DEFAULT '')")
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -757,6 +995,10 @@ object MailCache {
                     db.execSQL("ALTER TABLE list_row ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0")
                     db.execSQL("UPDATE list_row SET bytes = length(json) + 64")
                 }
+            }
+            if (oldVersion < 5) {
+                // v5：本地全文搜索。老库的纯文本由 MailCache 在后台回填（见 ensureFtsIndex）。
+                createSearch(db)
             }
         }
 

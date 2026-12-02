@@ -51,6 +51,9 @@ import com.otscup.otsmail.data.MailCache
 import com.otscup.otsmail.data.MailAddress
 import com.otscup.otsmail.data.MailDetail
 import com.otscup.otsmail.data.OAuthTiming
+import com.otscup.otsmail.data.Outbox
+import com.otscup.otsmail.data.OutboxMail
+import com.otscup.otsmail.data.OutboxScheduler
 import com.otscup.otsmail.data.PushManager
 import com.otscup.otsmail.data.QrScanBus
 import com.otscup.otsmail.data.ExtMailStore
@@ -64,7 +67,9 @@ import com.otscup.otsmail.schedule.SnoozeRouter
 import com.otscup.otsmail.schedule.SnoozeScheduler
 import com.otscup.otsmail.ui.theme.OT
 import com.otscup.otsmail.ui.theme.OTTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private sealed interface Route {
     data object ServerSetup : Route
@@ -102,6 +107,8 @@ private sealed interface Route {
     data object ServerSettings : Route
     data object AllMail : Route
     data object Drafts : Route
+    /** 离线/失败待重发的发件箱（本地加密队列） */
+    data object Outbox : Route
     data object ScheduledSends : Route
     /** 稍后提醒（本机、跟随账号；不改服务端） */
     data object SnoozeReminders : Route
@@ -132,6 +139,17 @@ fun OtsApp() {
     val context = LocalContext.current
     // 列表/详情缓存要在 Session 之前初始化：退出登录时会清空它
     MailCache.init(context.applicationContext)
+    // 冷启动补齐离线发件箱：上次进程被杀时 sending 的条目转失败，pending 的重新排一次
+    LaunchedEffect(Unit) {
+        if (!BuildConfig.DEMO) {
+            withContext(Dispatchers.IO) {
+                Outbox.recoverInterrupted(context)
+                if (Outbox.list(context).any { it.status == OutboxMail.STATUS_PENDING }) {
+                    OutboxScheduler.schedule(context)
+                }
+            }
+        }
+    }
     val session = remember {
         Session(context).also {
             it.apply()
@@ -375,6 +393,7 @@ fun OtsApp() {
                     onOpenAi = { aiOpen = true },
                     onOpenQrScan = { go(Route.QrScan) },
                     onOpenDrafts = { go(Route.Drafts) },
+                    onOpenOutbox = { go(Route.Outbox) },
                     onOpenSnooze = { go(Route.SnoozeReminders) },
                     onOpenExtDetail = { localId, sent -> go(Route.ExtDetail(localId, sent)) },
                     onComposeExt = { extId, accountId, address ->
@@ -405,6 +424,10 @@ fun OtsApp() {
                         onBack = { goBack() },
                         onOpen = { draftId -> go(Route.Compose("", "", "", draftId = draftId)) },
                     )
+                }
+
+                Route.Outbox -> SlidePage(onDismiss = onDismissRoute, enabled = slideEnabled) {
+                    OutboxScreen(onBack = { goBack() }, onToast = toast)
                 }
 
                 Route.ScheduledSends -> SlidePage(onDismiss = onDismissRoute, enabled = slideEnabled) {
@@ -590,6 +613,7 @@ fun OtsApp() {
                         onOpenSystemSettings = { go(Route.SystemSettings) },
                         onOpenExtAccounts = { go(Route.ExtBind) },
                         onOpenScheduled = { go(Route.ScheduledSends) },
+                        onOpenOutbox = { go(Route.Outbox) },
                         onOpenSnooze = { go(Route.SnoozeReminders) },
                         onOpenSessions = { go(Route.Sessions) },
                         onOpenUnsubscribe = { go(Route.Unsubscribe) },
@@ -755,6 +779,7 @@ fun OtsApp() {
                             onOpenAi = { aiOpen = true },
                             onOpenQrScan = { go(Route.QrScan) },
                             onOpenDrafts = { go(Route.Drafts) },
+                            onOpenOutbox = { go(Route.Outbox) },
                             onOpenSnooze = { go(Route.SnoozeReminders) },
                             onOpenExtDetail = { localId, sent -> go(Route.ExtDetail(localId, sent)) },
                             onComposeExt = { extId, accountId, address ->

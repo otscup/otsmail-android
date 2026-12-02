@@ -29,6 +29,8 @@ data class ExtSyncReport(
     val restored: Int = 0,
     val failed: Int = 0,
     val errors: List<String> = emptyList(),
+    /** 本轮失败里是否包含可重试的连接类错误（供 WorkManager 决定退避重试） */
+    val retryable: Boolean = false,
     /** 本轮真正新插入本地的邮件：IDLE/推送触发时用来弹通知（普通同步忽略） */
     val newMails: List<ExtLocalMail> = emptyList(),
 )
@@ -173,7 +175,7 @@ object ExtSync {
             } catch (e: Throwable) {
                 val reason = "读取账户失败：" + ExtSyncError.reason(e)
                 emit(ExtSyncPhase.FAILED, reason, manual = manual)
-                return@withContext ExtSyncReport(failed = 1, errors = listOf(reason))
+                return@withContext ExtSyncReport(failed = 1, errors = listOf(reason), retryable = true)
             }
 
             var total = 0
@@ -181,6 +183,7 @@ object ExtSync {
             var archived = 0
             var restored = 0
             var failed = 0
+            var retryable = false
             val errors = mutableListOf<String>()
             val newMails = mutableListOf<ExtLocalMail>()
 
@@ -206,6 +209,7 @@ object ExtSync {
                     val reason = "完全失败：" + ExtSyncError.reason(e)
                     Log.w(TAG, "账户 #$extId 同步中断：$reason", e)
                     failed++
+                    if (isConnectionBroken(e)) retryable = true
                     errors += "#$extId $reason"
                     ExtMailStore.markError(extId, reason)
                     runCatching { Api.extSyncError(extId, reason, o.optLong("uid_validity", 0L)) }
@@ -238,6 +242,7 @@ object ExtSync {
                 restored = restored,
                 failed = failed,
                 errors = errors,
+                retryable = retryable,
                 newMails = newMails,
             )
         }

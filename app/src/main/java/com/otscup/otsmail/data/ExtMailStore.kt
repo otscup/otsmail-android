@@ -62,8 +62,8 @@ object ExtMailStore {
 
     private const val DB_NAME = "otsmail_ext.db"
 
-    /** v2：ext_mail 增加 starred 列，并新增 ext_sent（外部账户直连 SMTP 的已发送本地副本） */
-    private const val DB_VERSION = 2
+    /** v3：全文搜索 FTS 表（ext_mail_fts / ext_sent_fts） */
+    private const val DB_VERSION = 3
 
     // 列表只取摘要列：body_text / body_html 不进列表查询，避免翻页时整窗正文进内存。
     private val RECEIVED_SUMMARY_COLUMNS = arrayOf(
@@ -76,17 +76,7 @@ object ExtMailStore {
         "cc", "date_ms", "snippet", "att_json",
     )
 
-    // 关键词搜索在 SQL 里做（含正文匹配），列表不再为了本地过滤而读正文。
-    private const val RECEIVED_SEARCH_FIELDS = 5
-    private const val RECEIVED_SEARCH_WHERE =
-        "instr(lower(subject), lower(?)) > 0 OR instr(lower(from_name), lower(?)) > 0 OR " +
-            "instr(lower(from_addr), lower(?)) > 0 OR instr(lower(snippet), lower(?)) > 0 OR " +
-            "instr(lower(body_text), lower(?)) > 0"
-    private const val SENT_SEARCH_FIELDS = 5
-    private const val SENT_SEARCH_WHERE =
-        "instr(lower(subject), lower(?)) > 0 OR instr(lower(from_addr), lower(?)) > 0 OR " +
-            "instr(lower(to_addr), lower(?)) > 0 OR instr(lower(snippet), lower(?)) > 0 OR " +
-            "instr(lower(body_text), lower(?)) > 0"
+    // 关键词搜索走 FTS（含正文纯文本），列表不再为了本地过滤而读正文。
 
     @Volatile
     private var helper: Helper? = null
@@ -94,12 +84,116 @@ object ExtMailStore {
     fun init(context: Context) {
         if (helper != null) return
         synchronized(this) {
-            if (helper == null) helper = Helper(context.applicationContext)
+            if (helper == null) {
+                helper = Helper(context.applicationContext)
+                // 老库升级后 FTS 是空的：后台一次性回填，不阻塞首屏
+                val h = helper ?: return
+                Thread {
+                    runCatching { rebuildFtsIfNeeded(h.writableDatabase) }
+                }.start()
+            }
         }
     }
 
     private fun db(): SQLiteDatabase =
         helper?.writableDatabase ?: throw IllegalStateException("ExtMailStore 未初始化")
+
+    // ---------------- 全文搜索 ----------------
+
+    private val ftsLock = Any()
+
+    /**
+     * v3 升级回填：只有 FTS 行数与主表不一致时才重建（首次升级、历史数据缺失）。
+     * 索引文本按 CJK 单字拆分，正文只存纯文本（body_text），HTML 不进索引。
+     */
+    private fun rebuildFtsIfNeeded(w: SQLiteDatabase) {
+        synchronized(ftsLock) {
+            val mailRows = countOf(w, "ext_mail")
+            val mailFts = countOf(w, "ext_mail_fts")
+            val sentRows = countOf(w, "ext_sent")
+            val sentFts = countOf(w, "ext_sent_fts")
+            if (mailRows == mailFts && sentRows == sentFts) return
+            w.beginTransaction()
+            try {
+                w.delete("ext_mail_fts", null, null)
+                w.delete("ext_sent_fts", null, null)
+                w.query(
+                    "ext_mail",
+                    arrayOf("local_id", "subject", "from_name", "from_addr", "snippet", "body_text"),
+                    null, null, null, null, "local_id ASC",
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        writeFts(
+                            w, "ext_mail_fts", c.getLong(0), c.getString(1),
+                            (c.getString(2).orEmpty() + " " + c.getString(3).orEmpty()).trim(),
+                            c.getString(4).orEmpty(), c.getString(5).orEmpty(),
+                        )
+                    }
+                }
+                w.query(
+                    "ext_sent",
+                    arrayOf("local_id", "subject", "from_addr", "to_addr", "snippet", "body_text"),
+                    null, null, null, null, "local_id ASC",
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        writeFts(
+                            w, "ext_sent_fts", c.getLong(0), c.getString(1),
+                            (c.getString(2).orEmpty() + " " + c.getString(3).orEmpty()).trim(),
+                            c.getString(4).orEmpty(), c.getString(5).orEmpty(),
+                        )
+                    }
+                }
+                w.setTransactionSuccessful()
+            } finally {
+                w.endTransaction()
+            }
+        }
+    }
+
+    private fun countOf(w: SQLiteDatabase, table: String): Int =
+        w.rawQuery("SELECT COUNT(*) FROM $table", null).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+
+    private fun writeFts(
+        w: SQLiteDatabase,
+        table: String,
+        rowid: Long,
+        subject: String,
+        sender: String,
+        snippet: String,
+        body: String,
+    ) {
+        w.delete(table, "rowid=?", arrayOf(rowid.toString()))
+        w.execSQL(
+            "INSERT INTO $table(rowid, subject, sender, snippet, body) VALUES(?,?,?,?,?)",
+            arrayOf<Any>(
+                rowid,
+                SearchText.indexable(subject),
+                SearchText.indexable(sender),
+                SearchText.indexable(snippet),
+                SearchText.indexable(body),
+            ),
+        )
+    }
+
+    /** 短语优先；含 CJK 且短语无结果时退回单字 AND。 */
+    private fun ftsIds(w: SQLiteDatabase, table: String, keyword: String, limit: Int): List<Long> {
+        fun query(match: String): List<Long> {
+            if (match.isBlank()) return emptyList()
+            val out = ArrayList<Long>()
+            runCatching {
+                w.rawQuery(
+                    "SELECT rowid FROM $table WHERE $table MATCH ? ORDER BY rowid DESC LIMIT ?",
+                    arrayOf(match, limit.toString()),
+                ).use { c -> while (c.moveToNext()) out.add(c.getLong(0)) }
+            }
+            return out
+        }
+        val phrase = query(SearchText.matchPhrase(keyword))
+        if (phrase.isNotEmpty() || !SearchText.hasCjk(keyword)) return phrase
+        return query(SearchText.matchAnd(keyword))
+    }
+
+    // ---------------- 游标 ----------------
 
     fun cursor(extId: Long): ExtLocalCursor? {
         db().query(
@@ -167,6 +261,12 @@ object ExtMailStore {
             put("created_at", System.currentTimeMillis())
         }
         val row = db().insertWithOnConflict("ext_mail", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+        if (row != -1L) {
+            writeFts(
+                db(), "ext_mail_fts", row, mail.subject,
+                (mail.fromName + " " + mail.fromAddr).trim(), mail.snippet, mail.bodyText,
+            )
+        }
         return row != -1L
     }
 
@@ -221,20 +321,19 @@ object ExtMailStore {
     ): List<ExtLocalMail> {
         if (extIds.isEmpty() || limit <= 0) return emptyList()
         val ids = extIds.joinToString(",") { it.toString() }
-        val args = ArrayList<String>()
+        val k = keyword.trim()
+        val hitIds = if (k.isNotEmpty()) ftsIds(db(), "ext_mail_fts", k, 500) else emptyList()
+        if (k.isNotEmpty() && hitIds.isEmpty()) return emptyList()
         val where = buildString {
             append("ext_id IN (").append(ids).append(")")
             if (sinceMs > 0) append(" AND date_ms >= ").append(sinceMs)
             if (starredOnly) append(" AND starred = 1")
-            val k = keyword.trim()
-            if (k.isNotEmpty()) {
-                append(" AND (").append(RECEIVED_SEARCH_WHERE).append(")")
-                repeat(RECEIVED_SEARCH_FIELDS) { args.add(k) }
-            }
+            // 关键词走 FTS（主题/发件人/摘要/正文纯文本），不再对正文做 instr 全表扫描
+            if (k.isNotEmpty()) append(" AND local_id IN (").append(hitIds.joinToString(",")).append(")")
         }
         val out = ArrayList<ExtLocalMail>()
         db().query(
-            "ext_mail", RECEIVED_SUMMARY_COLUMNS, where, args.toTypedArray(),
+            "ext_mail", RECEIVED_SUMMARY_COLUMNS, where, null,
             null, null, "date_ms DESC, local_id DESC", limit.toString(),
         ).use { c ->
             while (c.moveToNext()) out.add(receivedSummaryRow(c))
@@ -277,9 +376,21 @@ object ExtMailStore {
      */
     fun deleteAccount(context: Context, extId: Long) {
         init(context)
-        db().delete("ext_mail", "ext_id = ?", arrayOf(extId.toString()))
-        db().delete("ext_sent", "ext_id = ?", arrayOf(extId.toString()))
-        db().delete("ext_state", "ext_id = ?", arrayOf(extId.toString()))
+        val id = arrayOf(extId.toString())
+        // 先删 FTS 行，再删主表；SQLite 不能直接对虚拟表做 JOIN 删除
+        db().delete(
+            "ext_mail_fts",
+            "rowid IN (SELECT local_id FROM ext_mail WHERE ext_id = ?)",
+            id,
+        )
+        db().delete(
+            "ext_sent_fts",
+            "rowid IN (SELECT local_id FROM ext_sent WHERE ext_id = ?)",
+            id,
+        )
+        db().delete("ext_mail", "ext_id = ?", id)
+        db().delete("ext_sent", "ext_id = ?", id)
+        db().delete("ext_state", "ext_id = ?", id)
     }
 
     /**
@@ -295,6 +406,8 @@ object ExtMailStore {
         try {
             db.delete("ext_mail", null, null)
             db.delete("ext_sent", null, null)
+            db.delete("ext_mail_fts", null, null)
+            db.delete("ext_sent_fts", null, null)
             db.delete("ext_state", null, null)
             db.setTransactionSuccessful()
         } finally {
@@ -316,6 +429,7 @@ object ExtMailStore {
 
     /** 上游已移入 Trash / 已删除：本地同步移除，避免列表里点开一封服务器上不存在的信 */
     fun deleteReceived(localId: Long) {
+        db().delete("ext_mail_fts", "rowid = ?", arrayOf(localId.toString()))
         db().delete("ext_mail", "local_id = ?", arrayOf(localId.toString()))
     }
 
@@ -336,7 +450,14 @@ object ExtMailStore {
             put("att_json", mail.attachmentsJson)
             put("created_at", System.currentTimeMillis())
         }
-        return db().insert("ext_sent", null, values)
+        val localId = db().insert("ext_sent", null, values)
+        if (localId != -1L) {
+            writeFts(
+                db(), "ext_sent_fts", localId, mail.subject,
+                (mail.fromAddr + " " + mail.toAddr).trim(), mail.snippet, mail.bodyText,
+            )
+        }
+        return localId
     }
 
     /** 已发送列表同样只取摘要列；正文由 [sentByLocalId] 在详情页按需取。 */
@@ -348,19 +469,17 @@ object ExtMailStore {
     ): List<ExtLocalMail> {
         if (extIds.isEmpty() || limit <= 0) return emptyList()
         val ids = extIds.joinToString(",") { it.toString() }
-        val args = ArrayList<String>()
+        val k = keyword.trim()
+        val hitIds = if (k.isNotEmpty()) ftsIds(db(), "ext_sent_fts", k, 500) else emptyList()
+        if (k.isNotEmpty() && hitIds.isEmpty()) return emptyList()
         val where = buildString {
             append("ext_id IN (").append(ids).append(")")
             if (sinceMs > 0) append(" AND date_ms >= ").append(sinceMs)
-            val k = keyword.trim()
-            if (k.isNotEmpty()) {
-                append(" AND (").append(SENT_SEARCH_WHERE).append(")")
-                repeat(SENT_SEARCH_FIELDS) { args.add(k) }
-            }
+            if (k.isNotEmpty()) append(" AND local_id IN (").append(hitIds.joinToString(",")).append(")")
         }
         val out = ArrayList<ExtLocalMail>()
         db().query(
-            "ext_sent", SENT_SUMMARY_COLUMNS, where, args.toTypedArray(),
+            "ext_sent", SENT_SUMMARY_COLUMNS, where, null,
             null, null, "date_ms DESC, local_id DESC", limit.toString(),
         ).use { c ->
             while (c.moveToNext()) out.add(sentSummaryRow(c))
@@ -374,6 +493,7 @@ object ExtMailStore {
     }
 
     fun deleteSent(localId: Long) {
+        db().delete("ext_sent_fts", "rowid = ?", arrayOf(localId.toString()))
         db().delete("ext_sent", "local_id = ?", arrayOf(localId.toString()))
     }
 
@@ -486,6 +606,7 @@ object ExtMailStore {
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_ext_mail_list ON ext_mail(ext_id, date_ms DESC)")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_ext_mail_uid ON ext_mail(ext_id, uid)")
             createSentTable(db)
+            createFts(db)
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -493,6 +614,15 @@ object ExtMailStore {
                 db.execSQL("ALTER TABLE ext_mail ADD COLUMN starred INTEGER NOT NULL DEFAULT 0")
                 createSentTable(db)
             }
+            if (oldVersion < 3) {
+                // v3：全文搜索；老数据的回填在 ExtMailStore.init 的后台线程里做
+                createFts(db)
+            }
+        }
+
+        private fun createFts(db: SQLiteDatabase) {
+            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS ext_mail_fts USING fts4(subject, sender, snippet, body, tokenize=unicode61)")
+            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS ext_sent_fts USING fts4(subject, sender, snippet, body, tokenize=unicode61)")
         }
 
         private fun createSentTable(db: SQLiteDatabase) {

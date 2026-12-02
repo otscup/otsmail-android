@@ -175,6 +175,8 @@ internal fun bodyShell(
 body{margin:0;padding:0;background:transparent;color:$fg;
 font:15px/20px -apple-system,"Noto Sans SC",sans-serif;letter-spacing:-0.24px;word-break:break-word}
 p{margin:0 0 12px}img,video{max-width:100%;height:auto}a{color:$link}
+/* 正文先出文字、图片后到：图片未解码前用中性底色占位，避免白洞 */
+img{background:rgba(127,127,127,.10)}
 img[data-ots-natural]{width:auto!important;height:auto!important}
 a.ots-smart-link{color:$link!important;text-decoration:underline!important}
 span.ots-row-icon{display:inline-block;width:18px;height:18px;margin-right:12px;vertical-align:-4px;color:$sys}
@@ -421,6 +423,14 @@ private const val SMALL_IMAGE_EDGE = 96
 private val IMG_WIDTH_ATTR = Regex("(?i)\\bwidth\\s*=\\s*[\"']?(\\d+)")
 private val IMG_HEIGHT_ATTR = Regex("(?i)\\bheight\\s*=\\s*[\"']?(\\d+)")
 private val IMG_STYLE_SIZE = Regex("(?i)\\b(?:width|height)\\s*:\\s*(\\d+)\\.?\\d*px")
+private val IMG_STYLE_HEIGHT = Regex("(?i)\\bheight\\s*:\\s*(\\d+)\\.?\\d*px")
+
+/** 只读明确声明的高度：骨架占位用，避免拿宽度估高度导致版式跳动。 */
+private fun declaredImageHeight(tagHtml: String): Int? {
+    val attr = IMG_HEIGHT_ATTR.find(tagHtml)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    val style = IMG_STYLE_HEIGHT.find(tagHtml)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    return attr ?: style
+}
 
 /** 从 <img> 标签里读声明尺寸（width/height 属性或 style）；读不到返回 null */
 private fun declaredImageEdge(tagHtml: String): Int? {
@@ -2024,7 +2034,7 @@ internal fun sanitizeEmailHtml(raw: String, baseUrl: String = "", enhanceSmartLi
         .replace(Regex("(?i)javascript:"), "#")
         .replace(Regex("(?i)vbscript:"), "#")
     val normalized = normalizeFixedWidths(markNaturalSizeImages(normalizeLayoutCentering(cleaned)))
-    val safe = neutralizeTrackingPixels(normalized)
+    val safe = decorateImagesForProgressiveLoad(neutralizeTrackingPixels(normalized))
     val safeUrls = if (baseUrl.isBlank()) safe else absolutizeHtmlUrls(safe, baseUrl)
     // 译文通常是纯文本或不完整 HTML，不做智能识别，避免把半残内容结构搞坏
     return if (enhanceSmartLinks) enhanceEmailContent(safeUrls) else safeUrls
@@ -2262,6 +2272,45 @@ private fun neutralizeTrackingPixels(html: String): String = html.replace(IMG_TA
         "src=$quote$TRANSPARENT_GIF$quote"
     }
 }
+
+/**
+ * 图片渐进加载：给正文图片加 loading=lazy / decoding=async，并按声明高度预留骨架位。
+ * - 文字先渲染，图片进入视口才请求，不再和首屏正文抢带宽；
+ * - 大图用声明高度（夹到 40–360px）撑出占位，避免图片到达时正文大幅跳动；
+ * - 追踪像素已在上一层换成 1px 透明图，这里跳过 data:/cid:，不会给它们加占位底色。
+ */
+private fun decorateImagesForProgressiveLoad(html: String): String = IMG_TAG.replace(html) { m ->
+    val tag = m.value
+    val src = IMG_SRC_QUOTED.find(tag)?.groupValues?.getOrNull(2).orEmpty()
+    if (src.isBlank() || src.startsWith("data:", ignoreCase = true) || src.startsWith("cid:", ignoreCase = true)) {
+        return@replace tag
+    }
+    val height = declaredImageHeight(tag)
+    val minHeight = if (height != null && height > SMALL_IMAGE_EDGE) {
+        // 只按明确声明的 height 预留，避免 1000×20 的分隔条被撑出大块空白
+        "min-height:${height.coerceIn(40, 360)}px;"
+    } else {
+        ""
+    }
+    val placeholder = "background:rgba(127,127,127,.10);$minHeight"
+    var out = tag
+    if (!Regex("(?i)\\bloading\\s*=").containsMatchIn(out)) out = appendAttr(out, "loading=\"lazy\"")
+    if (!Regex("(?i)\\bdecoding\\s*=").containsMatchIn(out)) out = appendAttr(out, "decoding=\"async\"")
+    val styleRegex = Regex("(?i)\\bstyle\\s*=\\s*([\"'])(.*?)\\1")
+    val styleMatch = styleRegex.find(out)
+    out = if (styleMatch != null) {
+        val old = styleMatch.groupValues[2].trim().trimEnd(';')
+        val merged = if (old.isEmpty()) placeholder else "$old;$placeholder"
+        out.replaceRange(styleMatch.range, "style=\"${merged.replace("\"", "&quot;")}\"")
+    } else {
+        appendAttr(out, "style=\"$placeholder\"")
+    }
+    out
+}
+
+/** 在 <img ...> 的结束尖括号前追加属性，兼容 `>` 与 `/>`。 */
+private fun appendAttr(tag: String, attr: String): String =
+    tag.replace(Regex("(?i)\\s*/?>\\s*$"), " $attr>")
 
 private fun isTrackingPixel(tag: String): Boolean {
     val lower = tag.lowercase()

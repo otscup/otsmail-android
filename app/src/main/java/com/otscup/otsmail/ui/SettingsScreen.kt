@@ -101,6 +101,7 @@ fun SettingsScreen(
     onOpenSystemSettings: () -> Unit = {},
     onOpenExtAccounts: () -> Unit = {},
     onOpenScheduled: () -> Unit = {},
+    onOpenOutbox: () -> Unit = {},
     onOpenSnooze: () -> Unit = {},
     onOpenSessions: () -> Unit = {},
     onOpenUnsubscribe: () -> Unit = {},
@@ -450,6 +451,13 @@ fun SettingsScreen(
                     title = "定时发送",
                     value = "查看待发送",
                     onClick = onOpenScheduled,
+                    showChevron = true,
+                )
+                OTDivider(inset = 16)
+                SettingRow(
+                    title = "发件箱",
+                    value = "离线待发 / 失败重试",
+                    onClick = onOpenOutbox,
                     showChevron = true,
                 )
                 OTDivider(inset = 16)

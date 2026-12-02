@@ -276,6 +276,8 @@ fun InboxScreen(
     onOpenQrScan: () -> Unit = {},
     /** 抽屉里的「草稿箱」：本地草稿不进服务端列表，交给 App 打开 DraftsScreen */
     onOpenDrafts: () -> Unit = {},
+    /** 离线/失败待重发的发件箱 */
+    onOpenOutbox: () -> Unit = {},
     /** 稍后提醒（本机、跟随账号） */
     onOpenSnooze: () -> Unit = {},
     /** 行内右滑 → 回复：由 App 负责拿原文并进写信页 */
@@ -311,6 +313,22 @@ fun InboxScreen(
     LaunchedEffect(keyword) {
         if (keyword.isBlank()) MailCache.dropKeywordSnapshots()
     }
+    /*
+     * 本地全文搜索：输入即查（120ms 防抖），不等服务端 280ms 那一步。
+     * 命中后列表直接显示本地结果；本地与服务端都没有时才回落到服务端搜索。
+     */
+    val localKeyword = kwText.trim()
+    var localHits by remember { mutableStateOf<List<MailItem>?>(null) }
+    LaunchedEffect(localKeyword) {
+        // 关键词一变先清旧结果，避免 120ms 防抖窗口里把上一个词的结果当成本次命中
+        localHits = null
+        if (localKeyword.isBlank()) {
+            return@LaunchedEffect
+        }
+        delay(120)
+        localHits = withContext(Dispatchers.IO) { MailCache.search(localKeyword, 80) }
+    }
+    val localSearchActive = localKeyword.isNotBlank() && !localHits.isNullOrEmpty()
     val category = if (current.key == "receive") InboxUi.category else ""
     val allAccounts = InboxUi.allAccounts
     // 读一下 accountTick，保证切换帐号（session.accountId 不是 State）也能重组
@@ -483,8 +501,11 @@ fun InboxScreen(
     }
 
     // ---- 合并列表：服务端 email 表（照旧走 MailCache 分页）+ 本地第三方邮件（按窗口补齐）----
-    val serverSnapshot = items.toList()
-    val hasMoreServer = items.size < store.total
+    // 本地搜索命中时用本地结果顶替服务端快照；没命中再走原来的服务端搜索。
+    val serverSnapshot = if (localSearchActive) localHits.orEmpty() else items.toList()
+    val hasMoreServer = !localSearchActive && items.size < store.total
+    // 搜索结果行高亮：本地即时结果优先用 localKeyword，服务端结果回落用防抖后的 keyword
+    val searchHighlight = localKeyword.ifBlank { keyword }.ifBlank { null }
     // 第三方邮件按信箱取源：收件箱/未读/已标星取本地已拉取的，已发送取本地发送副本；
     // 垃圾箱/已删除这些服务端专属箱不再混入第三方邮件（本地没有 Trash 副本，也就无法恢复）
     val extSourceKind = when (current.key) {
@@ -740,9 +761,14 @@ fun InboxScreen(
     }
 
     suspend fun loadMore() {
+        // 本地搜索结果已经覆盖当前关键词：不要再按服务端页码翻页
+        if (localSearchActive) return
         if (store.loadingMore || items.size >= store.total) return
+        val next = store.page + 1
+        // 同一页失败后 30 秒内不重复请求；滚动触底会反复触发，失败不能被当成"新事件"
+        if (next == store.loadMoreFailedPage && System.currentTimeMillis() < store.loadMoreRetryAt) return
         store.loadingMore = true
-        runCatching { Api.parseList(fetchRaw(store.page + 1)) }
+        runCatching { Api.parseList(fetchRaw(next)) }
             .onSuccess { (list, n) ->
                 val ids = items.mapTo(HashSet()) { it.emailId }
                 val add = list.filter { it.emailId !in ids }
@@ -750,7 +776,14 @@ fun InboxScreen(
                 store.total = n.toInt()
                 store.page += 1
                 store.error = ""
+                store.loadMoreFailedPage = -1
+                store.loadMoreRetryAt = 0L
                 if (add.isNotEmpty()) MailCache.savePage(store, store.page, add, n.toInt())
+            }
+            .onFailure {
+                // 失败静默；记住这一次失败的页码，避免触底事件连续重试把网络打满
+                store.loadMoreFailedPage = next
+                store.loadMoreRetryAt = System.currentTimeMillis() + 30_000L
             }
             // 滚动触底是自动行为，失败必须静默：离线浏览缓存时不能反复往标题下弹错误
         store.loadingMore = false
@@ -830,7 +863,12 @@ fun InboxScreen(
     // MailSync.rev 进 key：推送 / 详情里的写操作到达时重新拉列表。
     // 推送连发时靠 effect 重启合并：等 300ms 期间再来一条会取消这一轮，只保留最后一轮；
     // 首次进入（syncRev < 0）不等待，避免冷启动凭空多 300ms。
-    LaunchedEffect(listKey, MailSync.rev) {
+    LaunchedEffect(listKey, MailSync.rev, localSearchActive) {
+        // 本地搜索已经命中：不再向服务端要同一关键词的列表，避免白跑一次搜索
+        if (localSearchActive) {
+            store.loading = false
+            return@LaunchedEffect
+        }
         if (store.syncRev >= 0 && MailSync.rev != store.syncRev) delay(300)
         // 冷启动：内存没有 → 先读 SQLite 渲染，再后台刷新（不显示骨架屏/loading）
         if (items.isEmpty()) {
@@ -873,7 +911,7 @@ fun InboxScreen(
     // 首屏预取：首帧出来后顺序取第 2、3 页，供滚到底时直接拼接。
     // 一次只发一个请求、且首屏刷新/下拉刷新在跑时让路，避免把首屏的 RTT 挤慢；搜索不预取。
     LaunchedEffect(listKey) {
-        if (keyword.isNotBlank() || store.total <= 20) return@LaunchedEffect
+        if (localSearchActive || keyword.isNotBlank() || store.total <= 20) return@LaunchedEffect
         delay(2500)
         var attempts = 0
         while (store.page < 3 && items.size < store.total && attempts < 2) {
@@ -1089,6 +1127,15 @@ fun InboxScreen(
                                     onClick = {
                                         close()
                                         onOpenDrafts()
+                                    },
+                                )
+                                DrawerRow(
+                                    icon = painterResource(R.drawable.ot_send),
+                                    label = "发件箱",
+                                    selected = false,
+                                    onClick = {
+                                        close()
+                                        onOpenOutbox()
                                     },
                                 )
                                 DrawerRow(
@@ -1478,6 +1525,7 @@ fun InboxScreen(
                                                     subject = ext.subject.ifEmpty { "（无主题）" },
                                                     snippet = ext.snippet,
                                                     time = TimeFmt.rowTime(row.timeText),
+                                                    highlight = searchHighlight,
                                                     unread = !isSentRow && !ext.seen,
                                                     starred = !isSentRow && ext.starred,
                                                     isVip = !isSentRow && Api.isVipSender(ext.fromAddr),
@@ -1588,6 +1636,7 @@ fun InboxScreen(
                                             subject = mail.subject.ifEmpty { "（无主题）" },
                                             snippet = mail.text,
                                             time = TimeFmt.rowTime(mail.time),
+                                            highlight = searchHighlight,
                                             unread = mail.unread,
                                             starred = mail.starred,
                                             isVip = mail.type != 1 && Api.isVipSender(mail.from),

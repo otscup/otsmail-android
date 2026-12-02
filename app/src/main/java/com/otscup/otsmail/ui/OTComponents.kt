@@ -68,6 +68,10 @@ import androidx.compose.ui.graphics.vector.VectorPath
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.annotation.DrawableRes
@@ -490,6 +494,26 @@ fun OTSelectionDot(selected: Boolean, size: Int = 22) {
     }
 }
 
+/** 把关键词命中的片段标底色；Compose 文本不需要 HTML 转义。 */
+private fun highlightText(text: String, keyword: String?, bg: Color): AnnotatedString {
+    val k = keyword?.trim().orEmpty()
+    if (k.isEmpty()) return AnnotatedString(text)
+    var idx = text.indexOf(k, 0, ignoreCase = true)
+    if (idx < 0) return AnnotatedString(text)
+    return buildAnnotatedString {
+        var last = 0
+        while (idx >= 0) {
+            append(text.substring(last, idx))
+            withStyle(SpanStyle(background = bg)) {
+                append(text.substring(idx, idx + k.length))
+            }
+            last = idx + k.length
+            idx = text.indexOf(k, last, ignoreCase = true)
+        }
+        append(text.substring(last))
+    }
+}
+
 /** 邮件行（.mail-row：78 高、12/14/11、头像 34、星标贴右下） */
 @Composable
 fun OTMailRow(
@@ -527,9 +551,12 @@ fun OTMailRow(
     status: Int = 0,
     mailType: Int = 0,
     onRetrySend: (() -> Unit)? = null,
+    /** 搜索关键词：命中的主题/发件人/摘要标底色；null 表示非搜索场景 */
+    highlight: String? = null,
 ) {
     val t = OT.type
     val c = OT.colors
+    val highlightBg = c.blue.copy(alpha = 0.18f)
     Box(
         Modifier
             .fillMaxWidth()
@@ -563,7 +590,7 @@ fun OTMailRow(
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        from,
+                        text = highlightText(from, highlight, highlightBg),
                         style = t.subhead.copy(fontWeight = FontWeight.SemiBold),
                         color = c.label,
                         maxLines = 1,
@@ -596,7 +623,7 @@ fun OTMailRow(
                 Spacer(Modifier.height(1.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        subject,
+                        text = highlightText(subject, highlight, highlightBg),
                         style = t.subhead.copy(fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal),
                         color = c.label,
                         maxLines = 1,
@@ -638,7 +665,7 @@ fun OTMailRow(
                 Spacer(Modifier.height(1.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        snippet,
+                        text = highlightText(snippet, highlight, highlightBg),
                         style = t.footnote,
                         color = if (unread) c.label else c.label2,
                         maxLines = 1,

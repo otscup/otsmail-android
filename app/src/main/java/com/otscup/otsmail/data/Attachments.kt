@@ -33,6 +33,9 @@ class AttachmentTooLarge(message: String = "附件超过 10MB，请下载查看"
  */
 object Attachments {
     const val MAX_BYTES = 10L * 1024 * 1024
+    /** 附件缓存总预算：单文件 10MB，留约 20 份的余量；超限按最后访问时间淘汰。 */
+    private const val CACHE_BUDGET_BYTES = 200L * 1024 * 1024
+    private const val PART_MAX_AGE_MS = 60L * 60 * 1000
 
     enum class Kind { IMAGE, PDF, OTHER }
 
@@ -130,18 +133,43 @@ object Attachments {
         val name = sha256(u).take(32)
         val f = File(dir, name)
         // 文件已缓存且非空：直接复用；签名 url 变化会产生新 hash，不会读到旧内容
-        if (f.exists() && f.length() > 0) return f
+        if (f.exists() && f.length() > 0) {
+            // 命中即刷新最后访问时间，给容量淘汰提供 LRU 依据
+            f.setLastModified(System.currentTimeMillis())
+            return f
+        }
         val tmp = File(dir, "$name.part")
         try {
             download(u, tmp)
             if (tmp.length() > MAX_BYTES) throw AttachmentTooLarge()
             if (f.exists()) f.delete()
             if (!tmp.renameTo(f)) throw IOException("附件缓存写入失败")
+            trimCache(dir, keep = f.name)
             return f
         } catch (e: Throwable) {
             tmp.delete()
             throw e
         }
+    }
+
+    /**
+     * 附件缓存按总容量淘汰：先清超过 1 小时的 .part 残留，再按 lastModified 从旧到新删，
+     * 直到回到预算内。所有预览/下载都在 [mutex] 内调用，[keep] 排除刚写入的文件。
+     */
+    private fun trimCache(dir: File, keep: String) {
+        val now = System.currentTimeMillis()
+        val files = dir.listFiles()?.filter { it.isFile } ?: return
+        files.filter { it.name.endsWith(".part") && now - it.lastModified() > PART_MAX_AGE_MS }
+            .forEach { runCatching { it.delete() } }
+        var total = files.filter { !it.name.endsWith(".part") }.sumOf { it.length() }
+        if (total <= CACHE_BUDGET_BYTES) return
+        files.filter { it.name != keep && !it.name.endsWith(".part") }
+            .sortedBy { it.lastModified() }
+            .forEach { old ->
+                if (total <= CACHE_BUDGET_BYTES) return
+                val size = old.length()
+                if (runCatching { old.delete() }.getOrDefault(false)) total -= size
+            }
     }
 
     private fun download(url: String, dest: File) {
