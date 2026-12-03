@@ -175,7 +175,12 @@ object ExtSync {
             } catch (e: Throwable) {
                 val reason = "读取账户失败：" + ExtSyncError.reason(e)
                 emit(ExtSyncPhase.FAILED, reason, manual = manual)
-                return@withContext ExtSyncReport(failed = 1, errors = listOf(reason), retryable = true)
+                // 只有网络/服务端临时故障才值得退避重试；401/403 等永久错误不再重试
+                return@withContext ExtSyncReport(
+                    failed = 1,
+                    errors = listOf(reason),
+                    retryable = isRetryable(e),
+                )
             }
 
             var total = 0
@@ -309,12 +314,16 @@ object ExtSync {
         // 游标回退（UIDVALIDITY 变化 / 首次绑定）：这一轮是历史重扫，旧邮件不能当成新邮件弹通知
         var fullScan = false
         val newMails = mutableListOf<ExtLocalMail>()
-        // 单封失败不终止整轮：记下跳过数与原因，游标推过这一封，避免同一封反复卡住
+        // 单封失败不终止整轮：永久性错误记下跳过数与原因，游标推过这一封；
+        // 非永久错误停在原地，按 [ExtArchiveRetryPolicy] 的上限重试，避免一封邮件被永久跳过
         var skipped = 0
         val skippedReasons = mutableListOf<String>()
         // 归档失败：游标必须停在这一封，下一轮重试（达到连续失败上限才允许越过）
         var archiveRetry = false
         var archiveRetryReason = ""
+        // 取信/解析失败：游标停在这一封，下一轮重试（达到上限才跳过）
+        var mailRetry = false
+        var mailRetryReason = ""
 
         ExtImapClient(server, address, secret).use { imap ->
             val box = imap.login()
@@ -419,13 +428,36 @@ object ExtSync {
                 } catch (e: Throwable) {
                     // 连接断了后面每封都会同样失败：游标停在上一封，下一轮从那封续拉
                     if (isConnectionBroken(e)) throw e
-                    skipped++
                     val reason = ExtSyncError.reason(e)
-                    skippedReasons += "#$uid $reason"
-                    Log.w(TAG, "UID $uid 处理失败已跳过：$reason", e)
-                    // 游标越过这一封，否则同一封会每轮都失败、永远拉不到后面的邮件
-                    lastUid = uid
-                    ExtMailStore.saveCursor(extId, address, uidValidity, lastUid, box.uidNext)
+                    if (isPermanentMailFailure(e)) {
+                        // 上游已删除 / 服务器明确拒绝这一封 / MIME 损坏：重试也不会成功，跳过
+                        skipped++
+                        skippedReasons += "#$uid $reason"
+                        Log.w(TAG, "UID $uid 永久失败已跳过：$reason", e)
+                        clearMailFail(prefs, extId)
+                        lastUid = uid
+                        ExtMailStore.saveCursor(extId, address, uidValidity, lastUid, box.uidNext)
+                    } else {
+                        // 其余错误先停在原地重试；连续失败到上限才越过，避免一封邮件把账户卡死
+                        val tries = bumpMailFail(prefs, extId, uid)
+                        when (ExtArchiveRetryPolicy.decide(failed = true, attempts = tries)) {
+                            ExtArchiveAction.SKIP -> {
+                                clearMailFail(prefs, extId)
+                                skipped++
+                                skippedReasons += "#$uid 连续失败 ${tries} 次已跳过：$reason"
+                                Log.w(TAG, "UID $uid 连续失败 $tries 次，跳过：$reason", e)
+                                lastUid = uid
+                                ExtMailStore.saveCursor(extId, address, uidValidity, lastUid, box.uidNext)
+                            }
+                            else -> {
+                                mailRetry = true
+                                mailRetryReason = "第 $uid 封处理失败（第 $tries/${ExtArchiveRetryPolicy.MAX_ATTEMPTS} 次），" +
+                                    "游标停在此处，下一轮重试：$reason"
+                                Log.w(TAG, "UID $uid 处理失败，保留游标：$reason", e)
+                            }
+                        }
+                    }
+                    if (mailRetry) break
                 }
             }
 
@@ -435,6 +467,7 @@ object ExtSync {
             val status = when {
                 // 归档失败优先报：这一轮没有越过那封，游标停着等下一轮重试
                 archiveRetry -> archiveRetryReason
+                mailRetry -> mailRetryReason
                 skipped == 0 -> ""
                 processed == 0 -> "完全失败：$skipped 封全部跳过，" + skippedReasons.first()
                 else -> "已同步 $processed 封，跳过 $skipped 封：" + skippedReasons.first()
@@ -541,6 +574,48 @@ object ExtSync {
         }
         is java.io.IOException -> true
         else -> false
+    }
+
+    /**
+     * 这一封还能不能重试。只认明确的永久性错误，其余一律留在原地重试：
+     * - 上游已删除：列 UID 时还在、取信时服务器已没有这封（OK 但无内容）；
+     * - 账户级鉴权/IMAP 关闭：重试也不会恢复；
+     * - MIME 解析失败（格式损坏）：同一份原文重试结果一样。
+     * 注意不能把 ExtProbeFailure.UNKNOWN 整体当永久错误：读连接的中断也会被包成 UNKNOWN，
+     * 那样会在网络抖动时把邮件永久跳过——正是这次要修的问题。
+     */
+    private fun isPermanentMailFailure(e: Throwable): Boolean = when (e) {
+        is ExtImapException ->
+            e.kind == ExtProbeFailure.AUTH_FAILED ||
+                e.kind == ExtProbeFailure.IMAP_DISABLED ||
+                e.message.orEmpty().startsWith("服务器没有返回邮件内容")
+        is IllegalArgumentException, is IndexOutOfBoundsException, is org.json.JSONException -> true
+        else -> false
+    }
+
+    /**
+     * 整轮级别的可重试判定（供 WorkManager 决定退避重试还是直接失败）：
+     * 网络/连接类、服务端 5xx/429/408 才重试；鉴权失效、账户被删、参数错误等永久性错误不重试。
+     */
+    fun isRetryable(e: Throwable): Boolean = when (e) {
+        is ExtImapException -> e.kind == ExtProbeFailure.TIMEOUT ||
+            e.kind == ExtProbeFailure.HOST_UNREACHABLE ||
+            e.kind == ExtProbeFailure.TLS_FAILED
+        is ApiException -> e.httpCode >= 500 || e.httpCode == 429 || e.httpCode == 408
+        is java.io.IOException, is javax.net.ssl.SSLException, is java.security.cert.CertificateException -> true
+        else -> false
+    }
+
+    /** 单封处理失败计数（与归档失败分开记，互不覆盖） */
+    private fun bumpMailFail(prefs: android.content.SharedPreferences, extId: Long, uid: Long): Int {
+        val key = "mail_fail_$extId"
+        val count = ExtArchiveRetryPolicy.nextAttempts(prefs.getString(key, ""), uid)
+        prefs.edit().putString(key, "$uid:$count").apply()
+        return count
+    }
+
+    private fun clearMailFail(prefs: android.content.SharedPreferences, extId: Long) {
+        prefs.edit().remove("mail_fail_$extId").apply()
     }
 
     /** 归档连续失败计数：记 uid 与次数，换一封就从 1 重新计 */

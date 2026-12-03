@@ -218,6 +218,12 @@ fun OtsApp() {
         runCatching { ScheduledSendScheduler.rescheduleAll(context.applicationContext) }
     }
 
+    // 检查更新：登录后才检查（不打断登录/服务器配置），节流 12 小时，
+    // 同一版本只自动提示一次；点到才下载，不会后台静默下载/安装
+    LaunchedEffect(session.token.isNotEmpty()) {
+        if (session.token.isNotEmpty()) UpdateUi.autoCheck(context.applicationContext)
+    }
+
     // 稍后提醒只排当前账号：切号/退出时已取消闹钟，重登同一账号在这里恢复。
     LaunchedEffect(session.token.isNotEmpty()) {
         runCatching { SnoozeScheduler.rescheduleForCurrentAccount(context.applicationContext) }
@@ -826,6 +832,9 @@ fun OtsApp() {
             }
 
             SnackbarHost(hostState = snackbar)
+
+            // 更新对话框：检查/说明/下载进度/安装，盖在任何页面之上
+            UpdateDialog()
 
             // 401 的唯一可见提示：不跳页、不清数据，点一下才去登录；重登成功回到原页面
             if (AuthState.expiredAt > 0L && route != Route.Login) {

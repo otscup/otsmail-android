@@ -260,6 +260,14 @@ object Api {
 
     // ---- 会话 ----
 
+    /**
+     * 服务端版本检查（公开接口，不需要登录）。
+     * 只返回 data；字段不足或服务器不可达时由调用方回退直接查 GitHub Releases。
+     */
+    suspend fun updateLatest(): JSONObject =
+        raw("GET", "/version/latest", auth = false, readTimeoutMs = 6_000)
+            .optJSONObject("data") ?: JSONObject()
+
     suspend fun login(
         email: String,
         password: String,

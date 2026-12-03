@@ -21,11 +21,12 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- 无 GMS 机型引导把本 App 加入「电池优化」白名单：否则系统会在后台冻结 IMAP IDLE -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- 应用内更新：下载完 APK 后交给系统安装器；仍需用户在设置里允许「安装未知应用」 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Android 11+ 包可见性：不声明的话 CustomTabsClient 找不到任何浏览器，
          resolveActivity 也永远返回 null，第三方登录会被误判成"设备没有浏览器"而落到 WebView。 -->
-    <queries>
-        <intent>
+    <queries>        <intent>
             <action android:name="android.intent.action.VIEW" />
             <category android:name="android.intent.category.BROWSABLE" />
             <data android:scheme="https" />
@@ -157,6 +158,17 @@
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
+
+        <!-- 应用内更新：安装包放在 cache/updates，用 FileProvider 交给系统安装器 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_paths" />
+        </provider>
 
         <!-- 服务端走 data 消息时才用得上这两个兜底（通知栏小图标/渠道）。
              渠道 id 必须指向 ensureChannel 里真正会创建、且不会被删除的那条，否则 FCM 找不到默认渠道 -->

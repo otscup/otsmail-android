@@ -60,8 +60,8 @@ android {
         return major * 10000 + minor * 100 + patch
     }
 
-    // 最后一个正式 tag 是 v0.3.15；下一个正式版是 0.3.16，发新 tag 后这里改成再下一个。
-    val nextReleaseName = "0.3.16"
+    // 最后一个正式 tag 是 v0.3.16；下一个正式版是 0.3.17，发新 tag 后这里改成再下一个。
+    val nextReleaseName = "0.3.17"
 
     val releaseVersionName = (project.findProperty("versionName") as String?)
         ?.removePrefix("v")
@@ -162,6 +162,8 @@ dependencies {
     // @Preview 只在开发期用，release 不需要打进依赖
     debugImplementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.activity:activity-compose:1.9.3")
+    // 应用内更新：FileProvider 把下载好的 APK 以 content:// 交给系统安装器
+    implementation("androidx.core:core-ktx:1.13.1")
     // Custom Tabs：OIDC 授权页放到 Chrome，WebAuthn（通行密钥）才可能被调起
     implementation("androidx.browser:browser:1.8.0")
     // Passkey 免密身份验证：Android 官方凭据管理器（Credential Manager）

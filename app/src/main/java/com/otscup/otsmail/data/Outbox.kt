@@ -288,18 +288,25 @@ object Outbox {
         OutboxScheduler.schedule(context)
     }
 
-    fun remove(context: Context, id: String) {
-        synchronized(lock) {
-            val list = read(context)
-            val target = list.firstOrNull { it.id == id } ?: return
-            target.attachments.forEach { runCatching { File(attDir(context), it.file).delete() } }
-            write(context, list.filterNot { it.id == id })
-            changed()
-        }
+    /**
+     * 删除条目。
+     * sending 状态下发送已经可能在进行/已完成，直接删除会让用户误以为「已取消」，
+     * 所以默认拒绝（返回 false），必须由界面二次确认后传 force=true。
+     */
+    fun remove(context: Context, id: String, force: Boolean = false): Boolean = synchronized(lock) {
+        val list = read(context)
+        val target = list.firstOrNull { it.id == id } ?: return true
+        if (target.status == OutboxMail.STATUS_SENDING && !force) return false
+        target.attachments.forEach { runCatching { File(attDir(context), it.file).delete() } }
+        write(context, list.filterNot { it.id == id })
+        changed()
+        true
     }
 
     /** 发送成功：删除索引与附件文件（草稿由调用方删）。 */
-    fun complete(context: Context, id: String) = remove(context, id)
+    fun complete(context: Context, id: String) {
+        remove(context, id, force = true)
+    }
 
     fun markSending(context: Context, id: String): Boolean = synchronized(lock) {
         val list = read(context)
@@ -553,7 +560,10 @@ object OutboxScheduler {
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .build()
         runCatching {
-            WorkManager.getInstance(app).enqueueUniqueWork(WORK, ExistingWorkPolicy.KEEP, request)
+            // KEEP 会直接丢弃「worker 正在跑时」新入队的请求，邮件会滞留到下次触发。
+            // APPEND_OR_REPLACE 把新请求排在当前任务之后补跑一次，且不会取消正在发送的条目；
+            // 同一条目不会重复发送：markSending 在锁内做 pending → sending 的原子切换。
+            WorkManager.getInstance(app).enqueueUniqueWork(WORK, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
         }
     }
 
@@ -572,34 +582,45 @@ class OutboxWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         if (!Outbox.isNetworkAvailable(app)) return Result.retry()
 
         var retry = false
-        for (mail in Outbox.list(app).filter { it.status == OutboxMail.STATUS_PENDING }) {
-            if (!Outbox.markSending(app, mail.id)) continue
-            Outbox.beginSending(mail.id)
-            try {
-                OutboxSender.send(app, mail)
-                Outbox.complete(app, mail.id)
-                mail.draftId?.let { id -> runCatching { Drafts.delete(app, id) } }
-                MailSync.changed()
-                if (mail.extId > 0) ExtSync.changed()
-            } catch (e: CancellationException) {
-                // WorkManager 取消（约束丢失/系统回收）：保持 sending，之后按时间阈值恢复
-                throw e
-            } catch (e: OutboxAttachmentException) {
-                // 附件取不回来：整封不发送，直接转失败并给出具体是哪些附件
-                Outbox.markFailed(app, mail.id, e.message.orEmpty())
-            } catch (e: Throwable) {
-                val reason = friendlyError(e).ifEmpty { e.message.orEmpty().ifEmpty { "发送失败" } }
-                if (Outbox.isRetryable(e)) {
-                    Outbox.markPending(app, mail.id, reason)
-                    retry = true
-                    // 网络类失败通常所有邮件都会失败：本轮到此为止，交给退避后的下一次
-                    break
-                } else {
-                    Outbox.markFailed(app, mail.id, reason)
+        // 发送过程中可能又有新邮件入队：每轮结束重读一次，直到没有 pending 为止，
+        // 避免「本轮快照之后入队」的邮件只能等下一次外部触发。
+        var round = 0
+        while (round++ < 20 && !retry) {
+            val pending = Outbox.list(app).filter { it.status == OutboxMail.STATUS_PENDING }
+            if (pending.isEmpty()) break
+            var progressed = false
+            for (mail in pending) {
+                if (!Outbox.markSending(app, mail.id)) continue
+                progressed = true
+                Outbox.beginSending(mail.id)
+                try {
+                    OutboxSender.send(app, mail)
+                    Outbox.complete(app, mail.id)
+                    mail.draftId?.let { id -> runCatching { Drafts.delete(app, id) } }
+                    MailSync.changed()
+                    if (mail.extId > 0) ExtSync.changed()
+                } catch (e: CancellationException) {
+                    // WorkManager 取消（约束丢失/系统回收）：保持 sending，之后按时间阈值恢复
+                    throw e
+                } catch (e: OutboxAttachmentException) {
+                    // 附件取不回来：整封不发送，直接转失败并给出具体是哪些附件
+                    Outbox.markFailed(app, mail.id, e.message.orEmpty())
+                } catch (e: Throwable) {
+                    val reason = friendlyError(e).ifEmpty { e.message.orEmpty().ifEmpty { "发送失败" } }
+                    if (Outbox.isRetryable(e)) {
+                        Outbox.markPending(app, mail.id, reason)
+                        retry = true
+                        // 网络类失败通常所有邮件都会失败：本轮到此为止，交给退避后的下一次
+                        break
+                    } else {
+                        Outbox.markFailed(app, mail.id, reason)
+                    }
+                } finally {
+                    Outbox.endSending(mail.id)
                 }
-            } finally {
-                Outbox.endSending(mail.id)
             }
+            // 一轮下来没有任何条目进入发送（都被并发改过状态）：退出，交给后续调度
+            if (!progressed) break
         }
         return if (retry) Result.retry() else Result.success()
     }

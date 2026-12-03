@@ -16,8 +16,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,6 +52,8 @@ fun OutboxScreen(onBack: () -> Unit, onToast: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     var ver by remember { mutableIntStateOf(0) }
     var list by remember { mutableStateOf<List<OutboxMail>>(emptyList()) }
+    // 发送中的条目删除前要二次确认：发送可能已经完成，删除只是本机记录消失
+    var confirmDelete by remember { mutableStateOf<OutboxMail?>(null) }
     // Outbox.rev 在 worker 改状态时也会 +1，回到前台/重试后列表能自动刷新
     LaunchedEffect(ver, Outbox.rev) {
         list = withContext(Dispatchers.IO) {
@@ -107,9 +111,15 @@ fun OutboxScreen(onBack: () -> Unit, onToast: (String) -> Unit) {
                             }
                         },
                         onDelete = {
-                            scope.launch {
-                                withContext(Dispatchers.IO) { Outbox.remove(ctx, item.id) }
-                                ver += 1
+                            if (item.status == OutboxMail.STATUS_SENDING) {
+                                // 发送中不能静默删除：先二次确认，说明可能已经发出
+                                confirmDelete = item
+                            } else {
+                                scope.launch {
+                                    // 点击后状态可能刚好变成 sending：这时也补一次确认
+                                    val ok = withContext(Dispatchers.IO) { Outbox.remove(ctx, item.id) }
+                                    if (ok) ver += 1 else confirmDelete = item
+                                }
                             }
                         },
                     )
@@ -118,6 +128,32 @@ fun OutboxScreen(onBack: () -> Unit, onToast: (String) -> Unit) {
             Spacer(Modifier.heightIn(min = 24.dp))
         }
         }
+    }
+
+    confirmDelete?.let { mail ->
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("删除正在发送的邮件？") },
+            text = {
+                Text(
+                    "这封邮件正在发送，删除只会移除本机记录，不能撤回可能已经发出的邮件。" +
+                        "如果不确定是否已发出，建议到原邮箱的「已发送」里确认后再删除。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val id = mail.id
+                    confirmDelete = null
+                    scope.launch {
+                        withContext(Dispatchers.IO) { Outbox.remove(ctx, id, force = true) }
+                        ver += 1
+                    }
+                }) { Text("仍然删除", color = c.red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = null }) { Text("取消") }
+            },
+        )
     }
 }
 
@@ -163,13 +199,12 @@ private fun OutboxRow(item: OutboxMail, onRetry: () -> Unit, onDelete: () -> Uni
                 modifier = Modifier.tapArea(onRetry).padding(horizontal = 8.dp, vertical = 8.dp),
             )
         }
-        if (item.status != OutboxMail.STATUS_SENDING) {
-            Text(
-                "删除",
-                style = t.footnote,
-                color = c.red,
-                modifier = Modifier.tapArea(onDelete).padding(horizontal = 8.dp, vertical = 8.dp),
-            )
-        }
+        // 发送中也能删，但点下去要先确认：可能已经发出
+        Text(
+            "删除",
+            style = t.footnote,
+            color = c.red,
+            modifier = Modifier.tapArea(onDelete).padding(horizontal = 8.dp, vertical = 8.dp),
+        )
     }
 }

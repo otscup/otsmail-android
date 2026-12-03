@@ -471,6 +471,19 @@ fun SettingsScreen(
                 SettingRow(title = "语言", value = "简体中文")
             }
 
+            OTGroupHeader("关于")
+            OTGroup(Modifier.padding(horizontal = OTSpace.s4)) {
+                SettingRow(
+                    title = "检查更新",
+                    value = UpdateUi.release
+                        ?.takeIf { it.versionCode > BuildConfig.VERSION_CODE }
+                        ?.let { "可更新到 v${it.versionName}" }
+                        ?: "当前 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                    onClick = { UpdateUi.open(context) },
+                    showChevron = true,
+                )
+            }
+
             OTGroupHeader("危险操作")
             OTGroup(Modifier.padding(horizontal = OTSpace.s4)) {
                 Row(

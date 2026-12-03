@@ -1,6 +1,7 @@
 package com.otscup.otsmail.push
 
 import android.content.Context
+import android.util.Log
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -11,12 +12,15 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import com.otscup.otsmail.BuildConfig
 import com.otscup.otsmail.data.Api
 import com.otscup.otsmail.data.ExtMailStore
 import com.otscup.otsmail.data.ExtSync
+import com.otscup.otsmail.data.ExtSyncError
 import com.otscup.otsmail.data.MailCache
 import com.otscup.otsmail.data.Session
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -82,9 +86,27 @@ class ExtSyncWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         if (Api.token.isEmpty() || Api.base.isEmpty()) return Result.success()
         MailCache.init(app)
         ExtMailStore.init(app)
-        return runCatching {
+        return try {
             val report = ExtSync.runOnce(app)
             if (report.retryable) Result.retry() else Result.success()
-        }.getOrElse { Result.retry() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            val reason = ExtSyncError.reason(e)
+            Log.w(TAG, "第三方邮箱同步失败：$reason", e)
+            // 只有可重试的失败才交给 WorkManager 退避；永久性错误直接失败并记录原因，
+            // 避免鉴权失效/账户被删这类问题无限指数退避
+            if (ExtSync.isRetryable(e)) {
+                Result.retry()
+            } else {
+                Result.failure(workDataOf(KEY_FAILURE to reason))
+            }
+        }
+    }
+
+    private companion object {
+        const val TAG = "ExtSyncWorker"
+        /** 永久性失败的原因，随 WorkInfo 输出，便于排查 */
+        const val KEY_FAILURE = "failure_reason"
     }
 }
