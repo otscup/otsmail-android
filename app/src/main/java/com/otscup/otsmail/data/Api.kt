@@ -1369,6 +1369,138 @@ object Api {
             ("unread" to unread.await()) + ("starred" to starred.await())
     }
 
+    // ---- 文件柜（与网页端 views/files 同一套 /file/* 接口）----
+
+    /**
+     * 文件柜条目：邮件附件（source=email）与单独上传（source=upload）合并返回。
+     * url 是服务端签好名的相对路径，下载/预览前用 [attachmentUrl] 补站点 origin。
+     */
+    data class CabinetFile(
+        val id: String,
+        val source: String,
+        val attId: Long,
+        val fileId: Long,
+        val filename: String,
+        val mimeType: String,
+        val size: Long,
+        val type: String,
+        val createTime: String,
+        val emailId: Long,
+        val subject: String,
+        val activeShareCount: Int,
+        val viewCount: Int,
+        val downloadCount: Int,
+        val url: String,
+    )
+
+    /** 服务端 /file/upload 的单文件上限（与网页端、Worker 一致）。 */
+    const val MAX_FILE_UPLOAD_BYTES: Long = 25L * 1024L * 1024L
+
+    suspend fun fileList(
+        page: Int,
+        size: Int = 30,
+        source: String = "",
+        type: String = "",
+        keyword: String = "",
+    ): Pair<List<CabinetFile>, Long> {
+        val q = StringBuilder("/file/list?page=$page&size=$size")
+        if (source.isNotEmpty()) q.append("&source=").append(URLEncoder.encode(source, "UTF-8"))
+        if (type.isNotEmpty()) q.append("&type=").append(URLEncoder.encode(type, "UTF-8"))
+        if (keyword.isNotBlank()) q.append("&keyword=").append(URLEncoder.encode(keyword, "UTF-8"))
+        return parseCabinetFiles(obj("GET", q.toString()))
+    }
+
+    /** 文件柜用量：{fileCount,totalBytes,maxFiles,maxTotalBytes}。 */
+    suspend fun fileUsage(): JSONObject = obj("GET", "/file/usage")
+
+    /** 上传单个文件；content 为纯 base64（不带 data: 前缀）。 */
+    suspend fun uploadCabinetFile(filename: String, contentType: String, base64: String) {
+        obj(
+            "POST", "/file/upload",
+            JSONObject()
+                .put("filename", filename)
+                .put("contentType", contentType)
+                .put("content", base64),
+            readTimeoutMs = 120_000,
+        )
+    }
+
+    /**
+     * 删除文件柜条目。deleteObject=true 时同时回收云端原对象：
+     * 邮件附件走 /file/att/:id（附件行保留，仅从文件柜隐藏），上传文件走 /file/:id。
+     */
+    suspend fun deleteCabinetFile(item: CabinetFile, deleteObject: Boolean = false) {
+        val path = if (item.source == "email") "/file/att/${item.attId}" else "/file/${item.fileId}"
+        obj("DELETE", path + if (deleteObject) "?deleteObject=1" else "")
+    }
+
+    /**
+     * 创建分享：kind 0=整封邮件 / 1=邮件附件 / 2=文件柜上传。
+     * 字段与服务端 share-service.create 对齐，返回 {shareId,token,url,code,expireTime,...}。
+     */
+    suspend fun createShare(
+        kind: Int,
+        expireDays: Int,
+        mode: String = "link",
+        allowDownload: Boolean = true,
+        password: String = "",
+        emailId: Long = 0,
+        attId: Long = 0,
+        fileId: Long = 0,
+    ): JSONObject = obj(
+        "POST", "/share/create",
+        JSONObject()
+            .put("kind", kind)
+            .put("emailId", emailId)
+            .put("attId", attId)
+            .put("fileId", fileId)
+            .put("expireDays", expireDays)
+            .put("mode", mode)
+            .put("allowDownload", allowDownload)
+            .put("password", password),
+    )
+
+    /** /file/list 的 data → (列表, total)；字段名与网页端 files/index.vue 完全一致。 */
+    fun parseCabinetFiles(d: JSONObject): Pair<List<CabinetFile>, Long> {
+        val arr = d.optJSONArray("list") ?: JSONArray()
+        val list = (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val attId = o.optLong("attId")
+            val fileId = o.optLong("fileId")
+            val source = o.optString("source")
+            CabinetFile(
+                id = o.optString("id").ifEmpty { "$source:${if (source == "email") attId else fileId}" },
+                source = source,
+                attId = attId,
+                fileId = fileId,
+                filename = o.optString("filename").ifEmpty { "（未命名文件）" },
+                mimeType = o.optString("mimeType"),
+                size = o.optLong("size"),
+                type = o.optString("type").ifEmpty { "other" },
+                createTime = o.optString("createTime"),
+                emailId = o.optLong("emailId"),
+                subject = o.optString("subject"),
+                activeShareCount = o.optInt("activeShareCount"),
+                viewCount = o.optInt("viewCount"),
+                downloadCount = o.optInt("downloadCount"),
+                url = o.optString("url"),
+            )
+        }
+        return list to d.optLong("total")
+    }
+
+    /** 站点 origin（分享取件页 /pick 等网页入口用）；base 为空时返回空串。 */
+    fun webOrigin(): String = runCatching {
+        val uri = java.net.URI(base.trimEnd('/'))
+        "${uri.scheme}://${uri.authority}"
+    }.getOrNull().orEmpty()
+
+    /** 文件柜/分享等操作失败的用户文案：401 必须显式提醒重新登录，不能只留空串。 */
+    fun actionError(e: Throwable): String {
+        if (e is ApiException && e.httpCode == 401) return "登录已失效，请重新登录后重试"
+        return friendlyError(e).ifEmpty { "操作失败，请稍后重试" }
+    }
+
     // ---- 解析小工具 ----
 
     private fun JSONArray?.mapObjects(block: (JSONObject) -> String): List<String> {

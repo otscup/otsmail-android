@@ -65,6 +65,7 @@ import com.otscup.otsmail.push.PushSettings
 import com.otscup.otsmail.BuildConfig
 import com.otscup.otsmail.R
 import com.otscup.otsmail.data.Api
+import com.otscup.otsmail.data.Outbox
 import com.otscup.otsmail.data.OtpVault
 import com.otscup.otsmail.data.Session
 import com.otscup.otsmail.data.ServerAddress
@@ -103,6 +104,7 @@ fun SettingsScreen(
     onOpenScheduled: () -> Unit = {},
     onOpenOutbox: () -> Unit = {},
     onOpenSnooze: () -> Unit = {},
+    onOpenFiles: () -> Unit = {},
     onOpenSessions: () -> Unit = {},
     onOpenUnsubscribe: () -> Unit = {},
     onOpenPasskey: () -> Unit = {},
@@ -153,6 +155,14 @@ fun SettingsScreen(
     var recoveryPassword by remember { mutableStateOf("") }
     var recoveryBusy by remember { mutableStateOf(false) }
     var deleteConfirm by remember { mutableStateOf(false) }
+    /** >0 表示发件箱还有这么多封未发出：退出登录前必须让用户明确知道会被删除 */
+    var logoutOutboxCount by remember { mutableStateOf(0) }
+    var logoutChecking by remember { mutableStateOf(false) }
+
+    fun logoutNow() {
+        session.clear()
+        onBack()
+    }
 
     // 进页面拉一次最新值（别的地方可能改过）
     LaunchedEffect(Unit) {
@@ -468,6 +478,13 @@ fun SettingsScreen(
                     showChevron = true,
                 )
                 OTDivider(inset = 16)
+                SettingRow(
+                    title = "文件柜",
+                    value = "附件与上传文件",
+                    onClick = onOpenFiles,
+                    showChevron = true,
+                )
+                OTDivider(inset = 16)
                 SettingRow(title = "语言", value = "简体中文")
             }
 
@@ -494,8 +511,17 @@ fun SettingsScreen(
                 OTDivider(inset = 16)
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 48.dp).tapArea {
-                        session.clear()
-                        onBack()
+                        if (!logoutChecking) {
+                            logoutChecking = true
+                            scope.launch {
+                                val pending = withContext(Dispatchers.IO) {
+                                    runCatching { Outbox.list(context).size }.getOrDefault(0)
+                                }
+                                logoutChecking = false
+                                // 有未发出的邮件：先弹确认，不能静默清空发件箱
+                                if (pending > 0) logoutOutboxCount = pending else logoutNow()
+                            }
+                        }
                     }.padding(horizontal = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) { Text("退出登录", style = t.body, color = c.red) }
@@ -861,6 +887,30 @@ fun SettingsScreen(
             }
             Spacer(Modifier.height(12.dp))
         }
+    }
+
+    if (logoutOutboxCount > 0) {
+        AlertDialog(
+            onDismissRequest = { logoutOutboxCount = 0 },
+            title = { Text("发件箱还有未发出的邮件", style = t.title3, color = c.label) },
+            text = {
+                Text(
+                    "发件箱里还有 $logoutOutboxCount 封邮件没有发出。退出登录会删除这些邮件，且无法恢复。" +
+                        "建议先保持登录、联网等待发送完成后再退出。",
+                    style = t.subhead, color = c.label2,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    logoutOutboxCount = 0
+                    logoutNow()
+                }) { Text("仍然退出", color = c.red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { logoutOutboxCount = 0 }) { Text("取消", color = c.label2) }
+            },
+            containerColor = c.bgElevated,
+        )
     }
 
     if (deleteConfirm) {

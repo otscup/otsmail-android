@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.AllInbox
 import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Insights
@@ -280,6 +281,8 @@ fun InboxScreen(
     onOpenOutbox: () -> Unit = {},
     /** 稍后提醒（本机、跟随账号） */
     onOpenSnooze: () -> Unit = {},
+    /** 文件柜：邮件附件与单独上传文件 */
+    onOpenFiles: () -> Unit = {},
     /** 行内右滑 → 回复：由 App 负责拿原文并进写信页 */
     onSwipeReply: (MailItem) -> Unit = {},
     /** 合并列表里点了第三方邮件：交给 App 打开详情；sent=true 表示点的是本地已发送副本 */
@@ -863,7 +866,9 @@ fun InboxScreen(
     // MailSync.rev 进 key：推送 / 详情里的写操作到达时重新拉列表。
     // 推送连发时靠 effect 重启合并：等 300ms 期间再来一条会取消这一轮，只保留最后一轮；
     // 首次进入（syncRev < 0）不等待，避免冷启动凭空多 300ms。
-    LaunchedEffect(listKey, MailSync.rev, localSearchActive) {
+    LaunchedEffect(listKey, MailSync.rev, localSearchActive, localHits) {
+        // 本地搜索还在 120ms 防抖窗口里：等结果出来再决定，避免本地 + 服务端两路并发请求
+        if (localKeyword.isNotBlank() && localHits == null) return@LaunchedEffect
         // 本地搜索已经命中：不再向服务端要同一关键词的列表，避免白跑一次搜索
         if (localSearchActive) {
             store.loading = false
@@ -1145,6 +1150,23 @@ fun InboxScreen(
                                     onClick = {
                                         close()
                                         onOpenSnooze()
+                                    },
+                                )
+                                DrawerRow(
+                                    icon = null,
+                                    label = "文件柜",
+                                    selected = false,
+                                    onClick = {
+                                        close()
+                                        onOpenFiles()
+                                    },
+                                    leading = {
+                                        Icon(
+                                            Icons.Outlined.Folder,
+                                            contentDescription = null,
+                                            tint = c.label2,
+                                            modifier = Modifier.size(22.dp),
+                                        )
                                     },
                                 )
                             }

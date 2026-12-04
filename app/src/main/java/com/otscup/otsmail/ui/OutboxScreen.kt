@@ -52,18 +52,35 @@ fun OutboxScreen(onBack: () -> Unit, onToast: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     var ver by remember { mutableIntStateOf(0) }
     var list by remember { mutableStateOf<List<OutboxMail>>(emptyList()) }
+    /** 索引损坏被隔离后保留的副本：存在时明确提示，避免把发件箱当成「本来就是空的」 */
+    var corruptBackup by remember { mutableStateOf(false) }
     // 发送中的条目删除前要二次确认：发送可能已经完成，删除只是本机记录消失
     var confirmDelete by remember { mutableStateOf<OutboxMail?>(null) }
     // Outbox.rev 在 worker 改状态时也会 +1，回到前台/重试后列表能自动刷新
     LaunchedEffect(ver, Outbox.rev) {
-        list = withContext(Dispatchers.IO) {
+        val loaded = withContext(Dispatchers.IO) {
             Outbox.recoverInterrupted(ctx)
-            Outbox.list(ctx)
+            Outbox.list(ctx) to (Outbox.corruptBackup(ctx) != null)
         }
+        list = loaded.first
+        corruptBackup = loaded.second
     }
 
     Column(Modifier.fillMaxSize().background(c.bgGrouped).statusBarsPadding().navigationBarsPadding()) {
         OTNavBar(title = "发件箱（${list.size}）", onLeading = onBack)
+
+        if (corruptBackup) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = OTSpace.s4, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "发件箱数据损坏，已保留副本（otsmail_outbox.bin.corrupt）。之前的待发邮件需要重新发送。",
+                    style = t.footnote,
+                    color = c.red,
+                )
+            }
+        }
 
         if (list.isEmpty()) {
             Column(

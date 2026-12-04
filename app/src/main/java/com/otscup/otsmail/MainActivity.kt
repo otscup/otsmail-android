@@ -10,6 +10,7 @@ import androidx.activity.enableEdgeToEdge
 import com.otscup.otsmail.data.OAuthCallbackBus
 import com.otscup.otsmail.data.OAuthTiming
 import com.otscup.otsmail.data.QrScanBus
+import com.otscup.otsmail.data.ShareInbox
 import com.otscup.otsmail.push.PushDedupe
 import com.otscup.otsmail.push.PushNotifications
 import com.otscup.otsmail.push.PushRouter
@@ -32,6 +33,8 @@ class MainActivity : ComponentActivity() {
         handleOAuthIntent(intent)
         // 长按图标「扫一扫」/外部唤起：otsmail://qr
         handleQrIntent(intent)
+        // 其他应用分享照片/文字：交给 OtsApp 决定去写信还是存文件柜
+        handleShareIntent(intent)
         enableEdgeToEdge()
         setContent { OtsApp() }
         maybeRunPushDedupeSelfTest(intent)
@@ -45,6 +48,7 @@ class MainActivity : ComponentActivity() {
         handleSnoozeIntent(intent)
         handleOAuthIntent(intent)
         handleQrIntent(intent)
+        handleShareIntent(intent)
         maybeRunPushDedupeSelfTest(intent)
     }
 
@@ -61,6 +65,40 @@ class MainActivity : ComponentActivity() {
     private fun handleQrIntent(intent: Intent?) {
         val data = intent?.data ?: return
         if (data.scheme == "otsmail" && data.host == "qr") QrScanBus.post()
+    }
+
+    /**
+     * 系统分享（ACTION_SEND / ACTION_SEND_MULTIPLE / ACTION_PROCESS_TEXT）。
+     * 处理后把 Action 和内容从 Intent 上移除：屏幕旋转/Activity 重建时同一个 Intent 不会再
+     * 二次弹出分享页，也不会覆盖用户已经完成的操作。
+     */
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action
+        if (action != Intent.ACTION_SEND &&
+            action != Intent.ACTION_SEND_MULTIPLE &&
+            action != Intent.ACTION_PROCESS_TEXT
+        ) return
+        val payload = ShareInbox.from(intent)
+        // 分享方若声明了可持久授权，顺手固化读权限：登录/切换页面后才读文件也不会失效
+        if (payload != null && intent.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0) {
+            payload.uris.forEach { raw ->
+                runCatching {
+                    contentResolver.takePersistableUriPermission(
+                        android.net.Uri.parse(raw),
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+            }
+        }
+        ShareInbox.post(payload)
+        runCatching {
+            intent.action = Intent.ACTION_MAIN
+            intent.removeExtra(Intent.EXTRA_TEXT)
+            intent.removeExtra(Intent.EXTRA_STREAM)
+            intent.removeExtra(Intent.EXTRA_PROCESS_TEXT)
+            intent.clipData = null
+        }
     }
 
     private fun handleSnoozeIntent(intent: Intent?) {

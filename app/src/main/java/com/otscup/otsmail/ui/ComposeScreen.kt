@@ -137,6 +137,8 @@ fun ComposeScreen(
     draftId: String? = null,
     /** 智能回复点选后带进来的正文；普通新建/回复为空 */
     initialBody: String = "",
+    /** 系统分享转写信：这些 content:// URI 作为附件预置 */
+    initialAttachmentUris: List<String> = emptyList(),
     /**
      * >0 表示这封信用该第三方邮箱自己的 SMTP 直连发出，而不是交给 otsmail 后端代发。
      * 此时发件人固定为 [extAddress]，不显示 otsmail 的账号切换、不追加 otsmail 签名。
@@ -263,18 +265,25 @@ fun ComposeScreen(
         val usedAtStart = attachments.sumOf { it.optLong("size", 0L) }
         var used = usedAtStart
         var overLimit = false
+        var oversize = 0
+        var unreadable = 0
+        var slotSkipped = 0
         val loaded = withContext(Dispatchers.IO) {
             val out = ArrayList<JSONObject>()
-            uris.take(remainingSlots).forEach { uri ->
-                if (overLimit) return@forEach
-                runCatching {
+            var slotLeft = remainingSlots
+            uris.forEach { uri ->
+                if (overLimit || slotLeft <= 0) return@forEach
+                try {
                     // 读流和 base64 都在 IO 线程，避免大附件卡住写信页
                     val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: return@runCatching
-                    if (bytes.size > 5 * 1024 * 1024) return@runCatching
+                        ?: throw java.io.FileNotFoundException("无法打开文件")
+                    if (bytes.size > 5 * 1024 * 1024) {
+                        oversize += 1
+                        return@forEach
+                    }
                     if (used + bytes.size > 10L * 1024 * 1024) {
                         overLimit = true
-                        return@runCatching
+                        return@forEach
                     }
                     val name = ctx.contentResolver
                         .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -289,6 +298,13 @@ fun ComposeScreen(
                             .put("contentType", mime),
                     )
                     used += bytes.size
+                    slotLeft -= 1
+                } catch (e: SecurityException) {
+                    unreadable += 1
+                } catch (e: java.io.FileNotFoundException) {
+                    unreadable += 1
+                } catch (e: Throwable) {
+                    unreadable += 1
                 }
             }
             out
@@ -305,6 +321,27 @@ fun ComposeScreen(
                 Toast.LENGTH_LONG,
             ).show()
         }
+        if (oversize > 0) {
+            Toast.makeText(ctx, "$oversize 个文件超过 5MB，未添加", Toast.LENGTH_LONG).show()
+        }
+        if (unreadable > 0) {
+            Toast.makeText(ctx, "$unreadable 个文件读取失败（权限不足或文件不可用）", Toast.LENGTH_LONG).show()
+        }
+        if (uris.size > remainingSlots && !overLimit) {
+            slotSkipped = uris.size - remainingSlots - oversize
+            if (slotSkipped > 0) {
+                Toast.makeText(ctx, "单封最多 10 个附件，超出的文件没有添加", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    // 系统分享转写信：只在进入页面时预置一次附件，避免重组时重复添加
+    var initialUrisLoaded by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (initialUrisLoaded) return@LaunchedEffect
+        initialUrisLoaded = true
+        val uris = initialAttachmentUris.mapNotNull { runCatching { android.net.Uri.parse(it) }.getOrNull() }
+        if (uris.isNotEmpty()) addFiles(uris)
     }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->

@@ -58,6 +58,7 @@ import com.otscup.otsmail.data.PushManager
 import com.otscup.otsmail.data.QrScanBus
 import com.otscup.otsmail.data.ExtMailStore
 import com.otscup.otsmail.data.Session
+import com.otscup.otsmail.data.ShareInbox
 import com.otscup.otsmail.data.SnoozeReminderStore
 import com.otscup.otsmail.push.ExtIdleManager
 import com.otscup.otsmail.push.PushRouter
@@ -94,6 +95,8 @@ private sealed interface Route {
         val quoteEmailId: Long? = null,
         /** 智能回复点选后带进写信页的正文；其它入口为空 */
         val body: String = "",
+        /** 系统分享转写信：这些 content:// 文件作为附件预置（读权限随分享 Intent 授予本 Activity） */
+        val attachmentUris: List<String> = emptyList(),
         /** >0 表示用这个第三方邮箱自己的 SMTP 发信，而不是 otsmail 后端代发 */
         val extId: Long = 0L,
         val extAccountId: Long = 0L,
@@ -110,6 +113,10 @@ private sealed interface Route {
     /** 离线/失败待重发的发件箱（本地加密队列） */
     data object Outbox : Route
     data object ScheduledSends : Route
+    /** 文件柜：邮件附件 + 单独上传，支持分享/下载/删除/跳转原邮件 */
+    data object Files : Route
+    /** 系统分享目标页：决定作为附件写信还是存入文件柜 */
+    data object ShareTarget : Route
     /** 稍后提醒（本机、跟随账号；不改服务端） */
     data object SnoozeReminders : Route
     /** 扫码确认网页端登录（App 必须已登录；不会拿到 token） */
@@ -203,6 +210,13 @@ fun OtsApp() {
         backStack.clear()
         route = Route.QrScan
     }
+    // 系统分享：内容先保存在 ShareInbox，未登录时停在登录页，登录成功后再进分享目标页
+    LaunchedEffect(ShareInbox.pending) {
+        if (ShareInbox.pending == null || session.token.isEmpty()) return@LaunchedEffect
+        if (route == Route.ShareTarget) return@LaunchedEffect
+        if (route != Route.Inbox) backStack.add(route) else backStack.clear()
+        route = Route.ShareTarget
+    }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     // 401 已经统一显示顶部提示，friendlyError 对 401 返回空串，这里再兜一层空消息
@@ -218,10 +232,11 @@ fun OtsApp() {
         runCatching { ScheduledSendScheduler.rescheduleAll(context.applicationContext) }
     }
 
-    // 检查更新：登录后才检查（不打断登录/服务器配置），节流 12 小时，
-    // 同一版本只自动提示一次；点到才下载，不会后台静默下载/安装
-    LaunchedEffect(session.token.isNotEmpty()) {
-        if (session.token.isNotEmpty()) UpdateUi.autoCheck(context.applicationContext)
+    // 启动时静默检查更新：与登录状态无关（更新信息来自公开的 Android Release），
+    // 每天最多自动查一次；失败只记日志不打扰。有新版本且本版本没提示过才弹一次窗。
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(3000)
+        UpdateUi.autoCheck(context.applicationContext)
     }
 
     // 稍后提醒只排当前账号：切号/退出时已取消闹钟，重登同一账号在这里恢复。
@@ -358,7 +373,13 @@ fun OtsApp() {
                         val pendingExt = PushRouter.consumeExt()
                         // 未登录时长按图标进的扫码：登录成功后继续
                         val pendingQr = QrScanBus.consume()
+                        val pendingShare = ShareInbox.pending != null
                         route = when {
+                            pendingShare -> {
+                                backStack.clear()
+                                Route.ShareTarget
+                            }
+
                             pendingQr -> {
                                 backStack.clear()
                                 Route.QrScan
@@ -401,6 +422,7 @@ fun OtsApp() {
                     onOpenDrafts = { go(Route.Drafts) },
                     onOpenOutbox = { go(Route.Outbox) },
                     onOpenSnooze = { go(Route.SnoozeReminders) },
+                    onOpenFiles = { go(Route.Files) },
                     onOpenExtDetail = { localId, sent -> go(Route.ExtDetail(localId, sent)) },
                     onComposeExt = { extId, accountId, address ->
                         go(
@@ -441,6 +463,41 @@ fun OtsApp() {
                         onBack = { goBack() },
                         onToast = toast,
                     )
+                }
+
+                Route.Files -> SlidePage(onDismiss = onDismissRoute, enabled = slideEnabled) {
+                    FileCabinetScreen(
+                        onBack = { goBack() },
+                        onOpenEmail = { id -> go(Route.Detail(id)) },
+                        onToast = toast,
+                    )
+                }
+
+                Route.ShareTarget -> SlidePage(onDismiss = onDismissRoute, enabled = slideEnabled) {
+                    val payload = ShareInbox.pending
+                    if (payload == null) {
+                        // 分享内容已被消费（例如返回/完成后重组）：退回收件箱，避免空白页
+                        LaunchedEffect(Unit) { route = Route.Inbox }
+                    } else {
+                        ShareTargetScreen(
+                            payload = payload,
+                            onBack = {
+                                ShareInbox.clear()
+                                goBack()
+                            },
+                            onSendMail = { text, uris ->
+                                ShareInbox.clear()
+                                // 分享目标页不留在返回栈：返回直接回到分享前的页面
+                                route = Route.Compose("", "", "", body = text, attachmentUris = uris)
+                            },
+                            onOpenFiles = {
+                                ShareInbox.clear()
+                                route = Route.Files
+                            },
+                            onLogin = { go(Route.Login) },
+                            onToast = toast,
+                        )
+                    }
                 }
 
                 Route.SnoozeReminders -> SlidePage(onDismiss = onDismissRoute, enabled = slideEnabled) {
@@ -621,6 +678,7 @@ fun OtsApp() {
                         onOpenScheduled = { go(Route.ScheduledSends) },
                         onOpenOutbox = { go(Route.Outbox) },
                         onOpenSnooze = { go(Route.SnoozeReminders) },
+                        onOpenFiles = { go(Route.Files) },
                         onOpenSessions = { go(Route.Sessions) },
                         onOpenUnsubscribe = { go(Route.Unsubscribe) },
                         onOpenPasskey = { go(Route.Passkey) },
@@ -737,6 +795,7 @@ fun OtsApp() {
                         quoteEmailId = r.quoteEmailId,
                         draftId = r.draftId,
                         initialBody = r.body,
+                        initialAttachmentUris = r.attachmentUris,
                         extId = r.extId,
                         extAddress = r.extAddress,
                         onOpenDrafts = {
@@ -787,6 +846,7 @@ fun OtsApp() {
                             onOpenDrafts = { go(Route.Drafts) },
                             onOpenOutbox = { go(Route.Outbox) },
                             onOpenSnooze = { go(Route.SnoozeReminders) },
+                            onOpenFiles = { go(Route.Files) },
                             onOpenExtDetail = { localId, sent -> go(Route.ExtDetail(localId, sent)) },
                             onComposeExt = { extId, accountId, address ->
                                 go(

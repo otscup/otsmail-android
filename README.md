@@ -166,10 +166,18 @@ app/src/main/java/com/otscup/otsmail/
 │   ├── Session.kt           账号、服务器地址、token 的本地持久化
 │   ├── ServerAddress.kt     服务器地址规范化 + websiteConfig 校验（自托管引导）
 │   ├── MailCache.kt         列表内存快照 + SQLite 缓存，保证进出详情不丢滚动位置
+│   ├── SearchText.kt        正文转纯文本 + 中文单字切分的本地 FTS 索引
 │   ├── Drafts.kt            草稿本地存取
+│   ├── Outbox.kt            离线发件箱：入队、发送与重试
+│   ├── ScheduledSend.kt     定时发送
+│   ├── Ext*.kt              第三方邮箱（IMAP / SMTP）绑定、同步与发信
+│   ├── E2EEManager.kt       端到端加密（RSA + AES-GCM）密钥与密文处理
+│   ├── OtpVault.kt          本机验证器（TOTP）密钥，Android Keystore 加密存放
+│   ├── Update.kt            检查更新、下载与签名校验
 │   ├── PushManager.kt       FCM token 获取与设备登记（失败静默，不阻塞界面）
 │   └── OAuthFlow.kt         OAuth 待处理请求 + 回调总线（跨进程存活）
-├── push/                    FCM 接收、通知构建、去重、深链路由
+├── push/                    FCM 接收、通知构建、去重、深链路由、第三方邮箱后台同步
+├── schedule/                定时发送与稍后提醒的 WorkManager 调度
 └── ui/                      Compose 页面与组件
     ├── App.kt               路由（服务器引导 → 登录 → 收件箱 ↔ 详情 / 写信，未引 navigation 库）
     ├── ServerSetupScreen.kt 首次启动的服务器地址引导页
@@ -177,6 +185,10 @@ app/src/main/java/com/otscup/otsmail/
     ├── InboxScreen.kt       收件箱与筛选
     ├── DetailScreen.kt      HTML 正文 WebView、附件、星标
     ├── ComposeScreen.kt     写信与附件
+    ├── OutboxScreen.kt      发件箱（待发 / 发送中 / 失败）
+    ├── SettingsScreen.kt    个人设置；SysSettingsScreen.kt 系统设置
+    ├── UpdateDialog.kt      应用内检查更新与安装
+    ├── AdminScreens.kt      管理后台（用户 / 角色 / 权限 / 分析）
     ├── AiScreen.kt          AI 命令
     ├── theme/               颜色、字号、间距 token
     └── motion/              滑动手势与转场
