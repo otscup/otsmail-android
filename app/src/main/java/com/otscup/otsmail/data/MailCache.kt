@@ -473,15 +473,18 @@ object MailCache {
         if (kw.isBlank()) return@withContext emptyList()
         val h = db ?: return@withContext emptyList()
         val w = h.readableDatabase
-        synchronized(ftsLock) {
+        // 锁内只取 FTS 命中的 id：逐条还原 MailItem 不依赖 ftsLock，
+        // 不能把最多 80 条 × 多次查询的耗时也压在锁里，否则会阻塞后台回填与其他搜索。
+        val ids = synchronized(ftsLock) {
             var q = SearchText.matchPhrase(kw)
-            var ids = queryFtsIds(w, q, limit)
-            if (ids.isEmpty() && SearchText.hasCjk(kw)) {
+            var hits = queryFtsIds(w, q, limit)
+            if (hits.isEmpty() && SearchText.hasCjk(kw)) {
                 q = SearchText.matchAnd(kw)
-                ids = queryFtsIds(w, q, limit)
+                hits = queryFtsIds(w, q, limit)
             }
-            ids.mapNotNull { id -> cachedItem(w, id) }
+            hits
         }
+        ids.mapNotNull { id -> cachedItem(w, id) }
     }
 
     private fun queryFtsIds(w: SQLiteDatabase, match: String, limit: Int): List<Long> {

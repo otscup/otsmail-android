@@ -18,6 +18,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -26,12 +27,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.otscup.otsmail.BuildConfig
 import com.otscup.otsmail.data.UpdateChecker
 import com.otscup.otsmail.data.UpdateDownloader
 import com.otscup.otsmail.data.UpdateException
+import com.otscup.otsmail.data.UpdateNotifications
 import com.otscup.otsmail.data.UpdateRelease
 import com.otscup.otsmail.data.UpdateStore
+import com.otscup.otsmail.data.updateErrorText
 import com.otscup.otsmail.ui.theme.OT
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -56,6 +62,8 @@ object UpdateUi {
     var downloadedFile by mutableStateOf<File?>(null)
     var error by mutableStateOf("")
     var needsPermission by mutableStateOf(false)
+    /** 应用是否在前台：后台下载完成时用系统通知提示安装，前台直接回到弹窗 */
+    var appVisible by mutableStateOf(false)
 
     private var job: Job? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -110,7 +118,7 @@ object UpdateUi {
                     }
                 }
             } catch (e: Throwable) {
-                error = e.message.orEmpty().ifEmpty { "检查更新失败，请稍后重试" }
+                error = updateErrorText(e, "检查更新失败，请稍后重试")
             } finally {
                 checking = false
             }
@@ -134,13 +142,17 @@ object UpdateUi {
                     }
                 }
                 progress = 1f
+                // 用户在下载期间关掉弹窗/切到后台也继续下；完成时回到前台自动弹安装确认，
+                // 不在前台则发一条系统通知，避免「下完了却没人知道」。
+                if (!appVisible) UpdateNotifications.notifyReady(context, r)
+                visible = true
             } catch (e: CancellationException) {
                 progress = 0f
                 error = ""
                 throw e
             } catch (e: Throwable) {
                 progress = 0f
-                error = e.message.orEmpty().ifEmpty { "下载失败，请重试" }
+                error = updateErrorText(e, "下载失败，请重试")
             } finally {
                 downloading = false
             }
@@ -157,6 +169,7 @@ object UpdateUi {
     fun install(context: Context) {
         val file = downloadedFile ?: return
         error = ""
+        UpdateNotifications.cancel(context)
         try {
             UpdateDownloader.install(context, file)
         } catch (e: UpdateException) {
@@ -165,7 +178,7 @@ object UpdateUi {
                 needsPermission = true
             }
         } catch (e: Throwable) {
-            error = e.message.orEmpty().ifEmpty { "无法调起系统安装器" }
+            error = updateErrorText(e, "无法调起系统安装器")
         }
     }
 
@@ -179,7 +192,8 @@ object UpdateUi {
     }
 
     fun dismiss() {
-        if (downloading) cancelDownload()
+        // 只关界面，不取消下载：下载继续在后台跑，完成后自动回到弹窗/发通知提示安装。
+        // 用户想真正中止下载时点弹窗里的「取消下载」。
         visible = false
     }
 }
@@ -190,6 +204,18 @@ object UpdateUi {
  */
 @Composable
 fun UpdateDialog() {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> UpdateUi.appVisible = true
+                Lifecycle.Event.ON_STOP -> UpdateUi.appVisible = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     if (!UpdateUi.visible) return
     val context = LocalContext.current
     val c = OT.colors
@@ -230,6 +256,12 @@ fun UpdateDialog() {
                             progress = { UpdateUi.progress },
                             modifier = Modifier.fillMaxWidth(),
                             color = c.blue,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "关闭弹窗或在后台时下载会继续，完成后会提示安装。",
+                            style = t.footnote,
+                            color = c.label2,
                         )
                     }
 

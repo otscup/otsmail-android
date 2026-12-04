@@ -1,5 +1,9 @@
 package com.otscup.otsmail.data
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -10,6 +14,8 @@ import android.provider.Settings
 import android.util.Log
 import androidx.core.content.FileProvider
 import com.otscup.otsmail.BuildConfig
+import com.otscup.otsmail.MainActivity
+import com.otscup.otsmail.push.PushNotifications
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -44,6 +50,16 @@ class UpdateException(
     val kind: Kind = Kind.OTHER,
 ) : Exception(message) {
     enum class Kind { NETWORK, VERIFY, INSTALL, OTHER }
+}
+
+/**
+ * 把底层异常换成界面上能直接展示的中文原因。
+ * 网络类异常（断网、DNS 失败、超时）原始 message 是英文技术信息，不能直接给用户看。
+ */
+fun updateErrorText(e: Throwable, fallback: String): String = when (e) {
+    is UpdateException -> e.message.orEmpty().ifEmpty { fallback }
+    is java.io.IOException -> "网络连接失败，请检查网络后重试"
+    else -> e.message.orEmpty().ifEmpty { fallback }
 }
 
 /**
@@ -84,14 +100,19 @@ object UpdateStore {
  *    能确认不比当前新就不再请求 GitHub。
  * 2) GitHub Releases API（正式 Release，tag 形如 v0.3.17，资产为 .apk）。
  *
- * 节流：自动检查 12 小时一次；手动检查也至少间隔 10 秒，避免连点刷接口。
+ * 节流：自动检查每天最多一次（成功与失败都记检查时间）；手动检查不受间隔限制。
  * 比较一律用换算后的 versionCode，不比较 versionName 字符串。
  */
 object UpdateChecker {
     private const val TAG = "Update"
-    private const val AUTO_GAP_MS = 12L * 60 * 60 * 1000
-    private const val MANUAL_GAP_MS = 10_000L
-    private const val GITHUB_API = "https://api.github.com/repos/otscup/otsmail/releases?per_page=30"
+    /** 自动检查每天最多一次；手动检查不受这个间隔限制。 */
+    private const val AUTO_GAP_MS = 24L * 60 * 60 * 1000
+    /**
+     * 正式 Release 在 Android 仓库（otscup/otsmail-android，tag 形如 v0.3.17）；
+     * otscup/otsmail 是网页/Worker 仓库，tag 是 web-v* / android-v*，没有 v* 正式 Release。
+     * 之前误查网页仓库，导致回退链永远找不到 APK，最终报「获取版本信息失败」。
+     */
+    private const val GITHUB_API = "https://api.github.com/repos/otscup/otsmail-android/releases?per_page=30"
 
     sealed interface Result {
         data class Found(val release: UpdateRelease) : Result
@@ -102,29 +123,24 @@ object UpdateChecker {
 
     suspend fun check(context: Context, manual: Boolean): Result = withContext(Dispatchers.IO) {
         if (BuildConfig.DEMO) return@withContext Result.Latest(BuildConfig.VERSION_NAME)
-        val gap = if (manual) MANUAL_GAP_MS else AUTO_GAP_MS
-        val since = System.currentTimeMillis() - UpdateStore.lastCheckedAt(context)
-        if (since in 0 until gap) return@withContext Result.Throttled
+        if (!manual) {
+            val since = System.currentTimeMillis() - UpdateStore.lastCheckedAt(context)
+            if (since in 0 until AUTO_GAP_MS) return@withContext Result.Throttled
+        }
+        try {
+            // 服务端提示：拿不到（未登录/服务器不可达）不影响回退 GitHub。
+            // 注意 /version/latest 只跟踪网页端的 web-v* 版本，和 App 的 v* 不是同一套号，
+            // 因此只认它直接下发的 Android 资产，不用 latest 字段比较版本。
+            val serverHint = runCatching { Api.updateLatest() }.getOrNull()
+            parseApkRelease(serverHint)?.let { return@withContext decide(it) }
 
-        // 服务端提示：拿不到（未登录/服务器不可达）不影响回退 GitHub
-        val serverHint = runCatching { Api.updateLatest() }.getOrNull()
-        parseApkRelease(serverHint)?.let {
+            val release = fetchGithubRelease()
+                ?: throw UpdateException("没有找到可用的 Android 安装包，请稍后重试", UpdateException.Kind.NETWORK)
+            decide(release)
+        } finally {
+            // 成功或失败都记一次检查时间：自动检查最多每天一次，失败也不会每次启动都重试。
             UpdateStore.markChecked(context)
-            return@withContext decide(it)
         }
-        val hintCode = serverHint?.let { versionCodeOfTag(it.optString("latest")) }
-        if (hintCode != null && hintCode <= BuildConfig.VERSION_CODE) {
-            UpdateStore.markChecked(context)
-            return@withContext Result.Latest(serverHint.optString("latest"))
-        }
-
-        val release = fetchGithubRelease()
-        if (release == null) {
-            // 服务端确认没更新时上面已经返回；走到这里说明没有任何可信来源
-            throw UpdateException("获取版本信息失败，请检查网络后重试", UpdateException.Kind.NETWORK)
-        }
-        UpdateStore.markChecked(context)
-        decide(release)
     }
 
     private fun decide(release: UpdateRelease): Result =
@@ -164,8 +180,14 @@ object UpdateChecker {
         )
     }
 
-    private fun fetchGithubRelease(): UpdateRelease? {
-        val body = httpGet(GITHUB_API, mapOf("Accept" to "application/vnd.github+json"))
+    private fun fetchGithubRelease(): UpdateRelease? =
+        parseGithubReleases(httpGet(GITHUB_API, mapOf("Accept" to "application/vnd.github+json")))
+
+    /**
+     * 解析 GitHub Releases 列表，只认正式、非预发布、tag 形如 vX.Y.Z、且带 APK 资产的版本。
+     * 单独拆出来便于用真实仓库返回结构（web-v* / android-v* / v* 混排）做单测。
+     */
+    internal fun parseGithubReleases(body: String): UpdateRelease? {
         val arr = JSONArray(body)
         var best: UpdateRelease? = null
         for (i in 0 until arr.length()) {
@@ -222,7 +244,14 @@ object UpdateChecker {
         }
         try {
             val code = conn.responseCode
-            if (code !in 200..299) throw UpdateException("版本接口 HTTP $code", UpdateException.Kind.NETWORK)
+            if (code !in 200..299) {
+                val reason = when (code) {
+                    403, 429 -> "请求过于频繁，请稍后再试"
+                    404 -> "未找到可用的发布版本"
+                    else -> "版本服务暂时不可用（HTTP $code），请稍后重试"
+                }
+                throw UpdateException(reason, UpdateException.Kind.NETWORK)
+            }
             return conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
             conn.disconnect()
@@ -298,7 +327,9 @@ object UpdateDownloader {
             verify(context, target, release)
             target
         } catch (e: Throwable) {
+            // verify() 在 rename 之后才失败时，坏包已经叫 update.apk；两个都要清掉
             tmp.delete()
+            target.delete()
             throw e
         } finally {
             conn.disconnect()
@@ -414,6 +445,52 @@ object UpdateDownloader {
         } catch (e: ActivityNotFoundException) {
             Log.w(TAG, "没有可用的系统安装器", e)
             throw UpdateException("没有可用的系统安装器，请到文件管理器手动打开安装包", UpdateException.Kind.INSTALL)
+        }
+    }
+}
+
+/**
+ * 后台下载完成的系统通知：只在应用不在前台时发，点通知回到应用继续安装。
+ * 不新增 manifest 权限/声明，复用应用已有通知能力；用户没开通知权限时静默跳过。
+ */
+object UpdateNotifications {
+    private const val TAG = "Update"
+    private const val CHANNEL = "ot_update_ready"
+    private const val NOTIFICATION_ID = 0x0751
+
+    fun notifyReady(context: Context, release: UpdateRelease) {
+        if (!PushNotifications.enabled(context)) return
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        runCatching {
+            if (nm.getNotificationChannel(CHANNEL) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(CHANNEL, "应用更新", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                        description = "更新包下载完成提醒"
+                        setShowBadge(false)
+                    },
+                )
+            }
+            val pending = PendingIntent.getActivity(
+                context,
+                NOTIFICATION_ID,
+                Intent(context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notification = Notification.Builder(context, CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("更新包已下载")
+                .setContentText("v${release.versionName} 已就绪，点击安装")
+                .setContentIntent(pending)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(NOTIFICATION_ID, notification)
+        }.onFailure { Log.w(TAG, "发送更新完成通知失败：${it.message}") }
+    }
+
+    fun cancel(context: Context) {
+        runCatching {
+            context.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
         }
     }
 }

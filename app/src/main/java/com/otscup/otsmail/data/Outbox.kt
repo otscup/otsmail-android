@@ -229,7 +229,11 @@ object Outbox {
             try {
                 attachments.forEachIndexed { i, o ->
                     val name = validateName(o.optString("filename").ifBlank { "attachment-$i" })
-                    val bytes = Base64.getDecoder().decode(o.optString("content"))
+                    // 入队层是最后一道关：content 缺失/为空说明上游组装有问题，
+                    // 不能把 0 字节附件当成正常附件存进来并发出去。
+                    val content = o.optString("content")
+                    require(content.isNotBlank()) { "附件内容为空：$name" }
+                    val bytes = Base64.getDecoder().decode(content)
                     val fileName = "${id}_$i.bin"
                     val f = File(attDir(app), fileName)
                     f.writeBytes(encrypt(app, bytes))
@@ -440,6 +444,8 @@ object Outbox {
         synchronized(lock) {
             val app = context.applicationContext
             runCatching { indexFile(app).delete() }
+            // 退出登录即上一个账号的数据整体清理：损坏副本也不留给下一个账号看到
+            runCatching { File(app.filesDir, "$FILE.corrupt").delete() }
             runCatching { attDir(app).deleteRecursively() }
             changed()
         }
@@ -450,15 +456,40 @@ object Outbox {
     private fun read(ctx: Context): List<OutboxMail> {
         val f = indexFile(ctx)
         if (!f.exists()) return emptyList()
-        return runCatching {
-            val plain = decrypt(ctx, f.readBytes()) ?: return emptyList()
-            val arr = JSONArray(String(plain, Charsets.UTF_8))
-            (0 until arr.length()).mapNotNull { OutboxMail.fromJson(arr.optJSONObject(it) ?: return@mapNotNull null) }
-        }.getOrElse {
+        val raw = runCatching { f.readBytes() }.getOrElse {
             Log.w(TAG, "读取发件箱失败：${it.message}")
-            emptyList()
+            return quarantine(ctx, f)
+        }
+        val plain = decrypt(ctx, raw) ?: return quarantine(ctx, f)
+        val arr = runCatching { JSONArray(String(plain, Charsets.UTF_8)) }.getOrElse {
+            Log.w(TAG, "解析发件箱索引失败：${it.message}")
+            return quarantine(ctx, f)
+        }
+        return (0 until arr.length()).mapNotNull {
+            OutboxMail.fromJson(arr.optJSONObject(it) ?: return@mapNotNull null)
         }
     }
+
+    /**
+     * 索引损坏/密钥对不上时把现场挪到 [FILE].corrupt 再返回空列表（与 Drafts 同一套模式）。
+     * 不隔离的话，下一次 enqueue 会把索引整体覆盖成只含新邮件，之前排队的邮件永久消失。
+     */
+    private fun quarantine(ctx: Context, f: File): List<OutboxMail> {
+        val bad = File(f.parentFile, "$FILE.corrupt")
+        runCatching {
+            if (bad.exists()) bad.delete()
+            if (!f.renameTo(bad)) {
+                f.copyTo(bad, overwrite = true)
+                f.delete()
+            }
+        }.onFailure { Log.w(TAG, "隔离损坏的发件箱索引失败", it) }
+        Log.w(TAG, "发件箱索引不可读，已保留副本 ${bad.name}")
+        return emptyList()
+    }
+
+    /** 是否存在损坏备份；界面据此给出明确提示，而不是把发件箱显示成空的。 */
+    fun corruptBackup(context: Context): File? =
+        File(context.applicationContext.filesDir, "$FILE.corrupt").takeIf { it.exists() }
 
     private fun write(ctx: Context, list: List<OutboxMail>) {
         val payload = JSONArray().apply { list.forEach { put(it.toJson()) } }.toString()
