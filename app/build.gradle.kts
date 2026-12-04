@@ -60,8 +60,8 @@ android {
         return major * 10000 + minor * 100 + patch
     }
 
-    // 最后一个正式 tag 是 v0.3.16；下一个正式版是 0.3.17，发新 tag 后这里改成再下一个。
-    val nextReleaseName = "0.3.17"
+    // 最后一个正式 tag 是 v0.3.18；下一个正式版是 0.3.19，发新 tag 后这里改成再下一个。
+    val nextReleaseName = "0.3.19"
 
     val releaseVersionName = (project.findProperty("versionName") as String?)
         ?.removePrefix("v")
