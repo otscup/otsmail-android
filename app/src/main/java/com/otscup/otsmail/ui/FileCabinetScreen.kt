@@ -2,17 +2,22 @@ package com.otscup.otsmail.ui
 
 import android.Manifest
 import android.app.DownloadManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.webkit.MimeTypeMap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -33,6 +38,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
@@ -67,13 +73,27 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
 import com.otscup.otsmail.data.Api
+import com.otscup.otsmail.data.AttachmentHttpError
+import com.otscup.otsmail.data.AttachmentText
+import com.otscup.otsmail.data.AttachmentTooLarge
+import com.otscup.otsmail.data.AttachmentUnavailable
+import com.otscup.otsmail.data.Attachments
 import com.otscup.otsmail.data.friendlyError
 import com.otscup.otsmail.ui.theme.OT
 import kotlinx.coroutines.Dispatchers
@@ -115,6 +135,7 @@ fun FileCabinetScreen(
     var deleting by remember { mutableStateOf(false) }
 
     var menuFor by remember { mutableStateOf<Api.CabinetFile?>(null) }
+    var previewFor by remember { mutableStateOf<Api.CabinetFile?>(null) }
     var deleteFor by remember { mutableStateOf<Api.CabinetFile?>(null) }
     var deleteOriginal by remember { mutableStateOf(false) }
     var shareFor by remember { mutableStateOf<Api.CabinetFile?>(null) }
@@ -356,6 +377,10 @@ fun FileCabinetScreen(
                             menuOpen = menuFor?.id == item.id,
                             onMenu = { menuFor = item },
                             onCloseMenu = { menuFor = null },
+                            onPreview = {
+                                menuFor = null
+                                previewFor = item
+                            },
                             onShare = {
                                 menuFor = null
                                 shareFor = item
@@ -474,6 +499,15 @@ fun FileCabinetScreen(
             onToast = onToast,
         )
     }
+
+    previewFor?.let { item ->
+        CabinetPreviewDialog(
+            item = item,
+            onDismiss = { previewFor = null },
+            onDownload = { beginDownload(item) },
+            onOpenExternal = { openCabinetExternally(ctx, item, onToast, scope) },
+        )
+    }
 }
 
 @Composable
@@ -482,6 +516,7 @@ private fun CabinetRow(
     menuOpen: Boolean,
     onMenu: () -> Unit,
     onCloseMenu: () -> Unit,
+    onPreview: () -> Unit,
     onShare: () -> Unit,
     onDownload: () -> Unit,
     onOpenEmail: () -> Unit,
@@ -490,7 +525,10 @@ private fun CabinetRow(
     val c = OT.colors
     val t = OT.type
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 76.dp).padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+        Modifier.fillMaxWidth().heightIn(min = 76.dp)
+            // 整行（含文件名）点按即预览；行尾更多菜单是独立可点区域，不冲突
+            .tapArea(onPreview)
+            .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -598,6 +636,291 @@ private fun CabinetRow(
             }
         }
     }
+}
+
+/** 文件柜预览能力：图片/PDF 复用 Attachments，纯文本本地展示，其余格式降级为下载或外部应用打开。 */
+private enum class CabinetPreviewKind { IMAGE, PDF, TEXT, UNSUPPORTED }
+
+private fun cabinetPreviewKind(filename: String, mime: String): CabinetPreviewKind {
+    val ext = filename.substringAfterLast('.', "").lowercase()
+    return when {
+        mime.startsWith("image/", true) ||
+            ext in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "jfif", "avif", "heic", "heif") ->
+            CabinetPreviewKind.IMAGE
+        mime.equals("application/pdf", true) || ext == "pdf" -> CabinetPreviewKind.PDF
+        mime.startsWith("text/", true) ||
+            ext in setOf(
+                "txt", "md", "markdown", "log", "csv", "tsv", "json", "xml", "yml", "yaml",
+                "ini", "conf", "properties", "html", "htm", "css", "js", "ts", "kt", "java",
+                "py", "sh", "bat", "sql",
+            ) -> CabinetPreviewKind.TEXT
+        else -> CabinetPreviewKind.UNSUPPORTED
+    }
+}
+
+/**
+ * 文件柜文件预览：全屏弹层，复用附件缓存与解码能力。
+ *
+ * 预览地址与下载同源（/file/list 返回的签名 url），不额外开服务端接口；
+ * 加载态只在当前页面居中转圈，不铺灰色占位块，避免和已有列表叠出黑灰底。
+ */
+@Composable
+private fun CabinetPreviewDialog(
+    item: Api.CabinetFile,
+    onDismiss: () -> Unit,
+    onDownload: () -> Unit,
+    onOpenExternal: () -> Unit,
+) {
+    val c = OT.colors
+    val t = OT.type
+    val context = LocalContext.current
+    val config = LocalConfiguration.current
+    val density = LocalDensity.current
+    val maxPx = with(density) { maxOf(config.screenWidthDp, config.screenHeightDp).dp.roundToPx() }
+    val url = remember(item.url) { Api.attachmentUrl(item.url) }
+    val kind = remember(item.filename, item.mimeType) { cabinetPreviewKind(item.filename, item.mimeType) }
+    // 超过附件预览上限（10MB）不再尝试下载解码，直接给下载入口，避免长时间等待后失败
+    val tooLarge = item.size > Attachments.MAX_BYTES
+
+    var retry by remember(item.url) { mutableIntStateOf(0) }
+    var loading by remember(item.url) { mutableStateOf(true) }
+    var error by remember(item.url) { mutableStateOf("") }
+    var bitmap by remember(item.url) { mutableStateOf<Bitmap?>(null) }
+    var text by remember(item.url) { mutableStateOf<AttachmentText?>(null) }
+
+    LaunchedEffect(url, kind, tooLarge, retry) {
+        bitmap = null
+        text = null
+        error = ""
+        if (url.isEmpty()) {
+            loading = false
+            error = "附件地址不可用，请刷新文件柜后重试"
+            return@LaunchedEffect
+        }
+        if (tooLarge || kind == CabinetPreviewKind.UNSUPPORTED) {
+            loading = false
+            return@LaunchedEffect
+        }
+        loading = true
+        runCatching {
+            when (kind) {
+                CabinetPreviewKind.IMAGE -> {
+                    val bmp = Attachments.image(context, url, maxPx)
+                    if (bmp == null) error = "图片解码失败，请下载查看" else bitmap = bmp
+                }
+                CabinetPreviewKind.PDF -> {
+                    val bmp = Attachments.pdfPage(context, url, maxPx)
+                    if (bmp == null) error = "PDF 解析失败，请下载查看" else bitmap = bmp
+                }
+                CabinetPreviewKind.TEXT -> text = Attachments.text(context, url)
+                CabinetPreviewKind.UNSUPPORTED -> Unit
+            }
+        }.onFailure { error = previewErrorText(it) }
+        loading = false
+    }
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier.fillMaxSize().background(c.bgGrouped).statusBarsPadding().navigationBarsPadding(),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "关闭",
+                    style = t.body.copy(fontWeight = FontWeight.Medium),
+                    color = c.blue,
+                    modifier = Modifier.clip(RoundedCornerShape(8.dp)).tapArea(onDismiss).padding(6.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    item.filename,
+                    style = t.subhead,
+                    color = c.label,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    "下载",
+                    style = t.footnote.copy(fontWeight = FontWeight.SemiBold),
+                    color = c.blue,
+                    modifier = Modifier.clip(RoundedCornerShape(8.dp)).tapArea(onDownload).padding(6.dp),
+                )
+            }
+            OTDivider()
+
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                val bmp = bitmap
+                val txt = text
+                when {
+                    tooLarge -> PreviewFallback(
+                        message = "文件较大（${formatFileSize(item.size)}），超过 10MB 在线预览上限",
+                        hint = "请下载后查看",
+                        onDownload = onDownload,
+                        onOpenExternal = null,
+                    )
+                    kind == CabinetPreviewKind.UNSUPPORTED -> PreviewFallback(
+                        message = "此格式暂不支持在应用内预览",
+                        hint = "可下载保存，或用其他应用打开",
+                        onDownload = onDownload,
+                        onOpenExternal = onOpenExternal,
+                    )
+                    loading -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(color = c.label3, strokeWidth = 2.dp)
+                        Spacer(Modifier.height(12.dp))
+                        Text("正在加载预览…", style = t.footnote, color = c.label2)
+                    }
+                    error.isNotEmpty() -> Column(
+                        Modifier.padding(horizontal = 32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(error, style = t.body, color = c.red, textAlign = TextAlign.Center)
+                        Spacer(Modifier.height(14.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            PreviewActionButton("重试", primary = false) { retry++ }
+                            PreviewActionButton("下载", primary = true, onClick = onDownload)
+                        }
+                    }
+                    bmp != null -> Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = item.filename,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    txt != null -> Column(
+                        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                txt.text.ifEmpty { "（空文件）" },
+                                style = t.footnote.copy(fontFamily = FontFamily.Monospace),
+                                color = c.label,
+                            )
+                        }
+                        if (txt.truncated) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                "文件较大，仅显示前 512KB，完整内容请下载查看",
+                                style = t.caption1,
+                                color = c.label2,
+                            )
+                        }
+                    }
+                    else -> Text("暂无可预览内容，请下载查看", style = t.footnote, color = c.label2)
+                }
+            }
+
+            if (kind == CabinetPreviewKind.PDF && bitmap != null) {
+                Text(
+                    "仅预览首页，完整内容请下载查看",
+                    style = t.caption1,
+                    color = c.label2,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+}
+
+/** 无法内联预览时的降级提示：明确原因 + 下载 / 用其他应用打开。 */
+@Composable
+private fun PreviewFallback(
+    message: String,
+    hint: String,
+    onDownload: () -> Unit,
+    onOpenExternal: (() -> Unit)?,
+) {
+    val c = OT.colors
+    val t = OT.type
+    Column(Modifier.padding(horizontal = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Icon(
+            Icons.AutoMirrored.Outlined.InsertDriveFile,
+            contentDescription = null,
+            tint = c.label4,
+            modifier = Modifier.size(52.dp),
+        )
+        Spacer(Modifier.height(14.dp))
+        Text(message, style = t.body.copy(fontWeight = FontWeight.SemiBold), color = c.label, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(4.dp))
+        Text(hint, style = t.footnote, color = c.label2, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            PreviewActionButton("下载", primary = true, onClick = onDownload)
+            if (onOpenExternal != null) {
+                PreviewActionButton("用其他应用打开", primary = false, onClick = onOpenExternal)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreviewActionButton(text: String, primary: Boolean, onClick: () -> Unit) {
+    val c = OT.colors
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (primary) c.blue else c.bgCard)
+            .tapArea(onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    ) {
+        Text(
+            text,
+            style = OT.type.footnote.copy(fontWeight = FontWeight.SemiBold),
+            color = if (primary) Color.White else c.label,
+        )
+    }
+}
+
+/** 预览失败文案：登录失效、签名过期、超限、地址缺失都要说清楚，不能只留「预览失败」。 */
+private fun previewErrorText(e: Throwable): String = when (e) {
+    is AttachmentTooLarge -> "文件超过 10MB，请下载查看"
+    is AttachmentUnavailable -> "附件地址不可用，请刷新文件柜后重试"
+    is AttachmentHttpError ->
+        if (e.code == 401) "登录已失效，请重新登录后重试" else "文件链接已过期，请刷新文件柜后重试"
+    else -> "预览失败：${e.message ?: "网络异常，请稍后重试"}"
+}
+
+/** 下载到 cache/preview 后交给系统「用其他应用打开」，整个过程失败都给明确提示。 */
+private fun openCabinetExternally(
+    context: Context,
+    item: Api.CabinetFile,
+    onToast: (String) -> Unit,
+    scope: kotlinx.coroutines.CoroutineScope,
+) {
+    val url = Api.attachmentUrl(item.url)
+    if (url.isEmpty()) {
+        onToast("附件地址不可用，请刷新文件柜后重试")
+        return
+    }
+    if (item.size > Attachments.MAX_BYTES) {
+        onToast("文件超过 10MB，请下载后打开")
+        return
+    }
+    onToast("正在准备文件…")
+    scope.launch {
+        val msg = runCatching {
+            val file = Attachments.exportForOpen(context, url, item.filename)
+            val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+            val mime = item.mimeType.ifBlank { guessMimeType(item.filename) }
+            val intent = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(Intent.createChooser(intent, "用其他应用打开").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            ""
+        }.getOrElse {
+            if (it is ActivityNotFoundException) "没有可打开此文件的应用" else previewErrorText(it)
+        }
+        if (msg.isNotEmpty()) withContext(Dispatchers.Main) { onToast(msg) }
+    }
+}
+
+private fun guessMimeType(filename: String): String {
+    val ext = filename.substringAfterLast('.', "").lowercase()
+    return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
 }
 
 /** 分享创建弹窗：字段与服务端 share/create 对齐（有效期 / 链接或取件码 / 是否允许下载 / 访问密码）。 */

@@ -2,4 +2,6 @@
 <paths>
     <!-- 只暴露更新缓存目录，安装包下载到 cache/updates -->
     <cache-path name="updates" path="updates/" />
+    <!-- 文件柜预览：下载到 cache/preview 后交给系统「用其他应用打开」 -->
+    <cache-path name="preview" path="preview/" />
 </paths>

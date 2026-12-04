@@ -21,6 +21,11 @@ import java.security.MessageDigest
 
 class AttachmentUnavailable(message: String = "附件地址不可用") : Exception(message)
 class AttachmentTooLarge(message: String = "附件超过 10MB，请下载查看") : Exception(message)
+/** 附件地址返回 401/403：登录失效或签名过期，调用方要给明确提示而不是「预览失败」。 */
+class AttachmentHttpError(val code: Int) : Exception("附件请求失败（HTTP $code）")
+
+/** 文本预览结果：truncated=true 表示只显示了前一段，完整内容需下载。 */
+data class AttachmentText(val text: String, val truncated: Boolean)
 
 /**
  * 附件内联预览：只用平台 BitmapFactory / PdfRenderer，不引图片库。
@@ -81,6 +86,46 @@ object Attachments {
     suspend fun pdfPage(context: Context, url: String, maxPx: Int): Bitmap? =
         withContext(Dispatchers.IO) {
             mutex.withLock { renderPdf(ensureFile(context, url), maxPx) }
+        }
+
+    /**
+     * 文本预览：只读取前 [maxBytes] 字节，超出部分不加载也不占内存。
+     * 编码按 UTF-8 解码（BOM 一并去掉），异常字节用替换字符兜底，不因个别坏字节整份失败。
+     */
+    suspend fun text(context: Context, url: String, maxBytes: Int = 512 * 1024): AttachmentText =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val file = ensureFile(context, url)
+                val truncated = file.length() > maxBytes
+                val bytes = file.inputStream().use { input ->
+                    val buf = ByteArray(minOf(file.length(), maxBytes.toLong()).toInt())
+                    var read = 0
+                    while (read < buf.size) {
+                        val n = input.read(buf, read, buf.size - read)
+                        if (n <= 0) break
+                        read += n
+                    }
+                    if (read <= 0) ByteArray(0) else buf.copyOf(read)
+                }
+                val content = String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
+                AttachmentText(content, truncated)
+            }
+        }
+
+    /**
+     * 把附件复制到 FileProvider 可暴露的 cache/preview 目录，交给系统「用其他应用打开」。
+     * 文件名做清洗并保留扩展名，否则外部应用无法按类型关联。
+     */
+    suspend fun exportForOpen(context: Context, url: String, filename: String): File =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val src = ensureFile(context, url)
+                val dir = File(context.cacheDir, "preview").apply { mkdirs() }
+                val dest = File(dir, safeName(filename))
+                if (dest.exists() && dest.length() == src.length()) return@withLock dest
+                src.copyTo(dest, overwrite = true)
+                dest
+            }
         }
 
     /**
@@ -196,6 +241,8 @@ object Attachments {
         }
         try {
             val code = conn.responseCode
+            // 401/403 单独抛出：登录失效或签名过期，页面需要提示重新登录/刷新，而不是笼统的失败
+            if (code == 401 || code == 403) throw AttachmentHttpError(code)
             if (code !in 200..299) throw IOException("附件请求失败（HTTP $code）")
             val total = conn.contentLengthLong
             if (total > MAX_BYTES) throw AttachmentTooLarge()
