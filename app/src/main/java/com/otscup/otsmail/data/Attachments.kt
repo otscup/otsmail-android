@@ -218,6 +218,13 @@ object Attachments {
     }
 
     private fun download(url: String, dest: File) {
+        // 服务端下发的 url 只接受 http(s)/data：file:// 之类会让本机文件被读进缓存再导出
+        if (!url.startsWith("http://", true) &&
+            !url.startsWith("https://", true) &&
+            !url.startsWith("data:", true)
+        ) {
+            throw AttachmentUnavailable()
+        }
         if (url.startsWith("data:", true)) {
             val comma = url.indexOf(',')
             if (comma <= 0) throw AttachmentUnavailable()

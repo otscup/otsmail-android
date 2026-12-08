@@ -1205,8 +1205,11 @@ fun DetailScreen(
                                 OpenPerf.mark("web_created")
                                 // 优先用 App 起好后预热好的实例：省掉引擎初始化的 0.9s+
                                 (WebViewPrewarm.take() ?: WebView(ctx)).apply {
-                                    // 正文来自外部邮件，不跑 JS
+                                    // 正文来自外部邮件，不跑 JS，也不提供 file:// / content:// 读取能力
                                     settings.javaScriptEnabled = false
+                                    settings.allowFileAccess = false
+                                    settings.allowContentAccess = false
+                                    settings.domStorageEnabled = false
                                     // 远程图片默认加载；追踪像素已在清洗阶段换成透明图，不会上报
                                     settings.blockNetworkImage = false
                                     // https 正文里的 http 图片（老邮件常见）也放行，交给取图器统一处理
