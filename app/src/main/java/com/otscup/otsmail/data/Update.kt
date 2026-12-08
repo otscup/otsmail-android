@@ -344,7 +344,8 @@ object UpdateDownloader {
             throw UpdateException("安装包大小不一致（期望 ${release.size}，实际 ${file.length()}）", UpdateException.Kind.VERIFY)
         }
         release.sha256?.let { expected ->
-            val actual = sha256(file.readBytes())
+            // 安装包可能有几十 MB：流式计算，不能整包读进内存（低端机直接 OOM）
+            val actual = sha256(file)
             if (!actual.equals(expected.trim(), ignoreCase = true)) {
                 throw UpdateException("安装包校验失败（sha256 不一致），已拒绝安装", UpdateException.Kind.VERIFY)
             }
@@ -404,6 +405,20 @@ object UpdateDownloader {
 
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    /** 流式 SHA-256：用于几十 MB 的安装包，避免整包读入内存。 */
+    private fun sha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
 
     fun canInstallPackages(context: Context): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
