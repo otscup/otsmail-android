@@ -650,7 +650,10 @@ class ExtIdleService : Service() {
             if (!PushDedupe.decideExt(applicationContext, mail.extId, mail.messageId)) return@forEach
             showExtNotification(mail)
         }
-        return true
+        // 这一轮没把游标推到底（可重试的账户级失败，或有邮件卡在归档/取信处）时不能推进基线，
+        // 否则下一轮 STATUS 看不出变化，卡住的邮件要等到再有一封新邮件才会重试。
+        // 永久性失败（密码错/账户被删）重试也没用，按原样推进，避免每 5 分钟反复登录。
+        return !report.pending && !report.retryable
     }
 
     private fun showExtNotification(mail: ExtLocalMail) {

@@ -33,6 +33,8 @@ data class ExtSyncReport(
     val retryable: Boolean = false,
     /** 本轮真正新插入本地的邮件：IDLE/推送触发时用来弹通知（普通同步忽略） */
     val newMails: List<ExtLocalMail> = emptyList(),
+    /** 有账户因为归档/取信失败停在原地等下一轮重试（游标没有推进到底） */
+    val pending: Boolean = false,
 )
 
 enum class ExtSyncPhase { IDLE, RUNNING, DONE, FAILED }
@@ -119,6 +121,8 @@ object ExtSync {
         val archived: Int,
         val restored: Int = 0,
         val newMails: List<ExtLocalMail> = emptyList(),
+        /** 本轮有邮件卡在游标处（归档/取信失败），下一轮还要重试 */
+        val pending: Boolean = false,
     )
 
     /** 登录后调用：节流 + 不占 UI 线程，失败只写本地/服务端状态，不弹提示 */
@@ -189,6 +193,7 @@ object ExtSync {
             var restored = 0
             var failed = 0
             var retryable = false
+            var pending = false
             val errors = mutableListOf<String>()
             val newMails = mutableListOf<ExtLocalMail>()
 
@@ -209,6 +214,7 @@ object ExtSync {
                     archived += result.archived
                     restored += result.restored
                     newMails += result.newMails
+                    pending = pending || result.pending
                 } catch (e: Throwable) {
                     // 单账户失败不影响其他账户；这一轮连登录/列 UID 都没过，属于完全失败
                     val reason = "完全失败：" + ExtSyncError.reason(e)
@@ -249,6 +255,7 @@ object ExtSync {
                 errors = errors,
                 retryable = retryable,
                 newMails = newMails,
+                pending = pending,
             )
         }
 
@@ -321,6 +328,7 @@ object ExtSync {
         // 归档失败：游标必须停在这一封，下一轮重试（达到连续失败上限才允许越过）
         var archiveRetry = false
         var archiveRetryReason = ""
+        var limitHit = false
         // 取信/解析失败：游标停在这一封，下一轮重试（达到上限才跳过）
         var mailRetry = false
         var mailRetryReason = ""
@@ -356,7 +364,11 @@ object ExtSync {
             Log.i(TAG, "同步开始 ext=$extId start=$start uidNext=${box.uidNext} 增量=${incremental.size} 窗口补=${fill.size}")
 
             for (uid in uids) {
-                if (processed + skipped >= limit) break
+                if (processed + skipped >= limit) {
+                    // 这一轮只处理了一部分，游标之后还有 UID：IDLE 侧不能把基线推到底
+                    limitHit = true
+                    break
+                }
                 try {
                     val fetchedMail = imap.fetch(uid)
                     val parsed = MimeParser.parse(fetchedMail.raw, fetchedMail.internalDateMs)
@@ -395,7 +407,8 @@ object ExtSync {
                     }
                     if (archiveRetry) break
                     if (archiveSkipped) {
-                        lastUid = uid
+                        // 时间窗口补历史可能带出比当前游标更小的 UID：只允许前进，不能把游标推回去
+                        lastUid = maxOf(lastUid, uid)
                         ExtMailStore.saveCursor(extId, address, uidValidity, lastUid, box.uidNext)
                         continue
                     }
@@ -421,7 +434,7 @@ object ExtSync {
                     val inserted = ExtMailStore.upsert(localMail)
                     if (inserted) newMails += localMail.copy(localId = ExtMailStore.lastLocalId(extId, messageId))
 
-                    lastUid = uid
+                    lastUid = maxOf(lastUid, uid)
                     ExtMailStore.saveCursor(extId, address, uidValidity, lastUid, box.uidNext)
                     processed++
                     archived++
@@ -435,7 +448,7 @@ object ExtSync {
                         skippedReasons += "#$uid $reason"
                         Log.w(TAG, "UID $uid 永久失败已跳过：$reason", e)
                         clearMailFail(prefs, extId)
-                        lastUid = uid
+                        lastUid = maxOf(lastUid, uid)
                         ExtMailStore.saveCursor(extId, address, uidValidity, lastUid, box.uidNext)
                     } else {
                         // 其余错误先停在原地重试；连续失败到上限才越过，避免一封邮件把账户卡死
@@ -446,7 +459,7 @@ object ExtSync {
                                 skipped++
                                 skippedReasons += "#$uid 连续失败 ${tries} 次已跳过：$reason"
                                 Log.w(TAG, "UID $uid 连续失败 $tries 次，跳过：$reason", e)
-                                lastUid = uid
+                                lastUid = maxOf(lastUid, uid)
                                 ExtMailStore.saveCursor(extId, address, uidValidity, lastUid, box.uidNext)
                             }
                             else -> {
@@ -482,12 +495,16 @@ object ExtSync {
             }
         }
 
-        // 游标回退的重扫可能把旧邮件当“新插入”，这里直接不给通知候选
-        if (fullScan && newMails.isNotEmpty()) {
-            Log.i(TAG, "历史重扫 ext=$extId 新增 ${newMails.size} 封，本轮不弹通知")
-            return AccountResult(processed, archived, restored.imported, emptyList())
+        // 游标回退的重扫、以及换机后从服务端归档补回历史，都可能把旧邮件当“新插入”，
+        // 这些不是刚刚到达的邮件，不能弹新邮件通知
+        if ((fullScan || restored.imported > 0) && newMails.isNotEmpty()) {
+            Log.i(
+                TAG,
+                "历史补拉 ext=$extId 新增 ${newMails.size} 封（fullScan=$fullScan restored=${restored.imported}），本轮不弹通知",
+            )
+            return AccountResult(processed, archived, restored.imported, emptyList(), archiveRetry || mailRetry || limitHit)
         }
-        return AccountResult(processed, archived, restored.imported, newMails)
+        return AccountResult(processed, archived, restored.imported, newMails, archiveRetry || mailRetry || limitHit)
     }
 
     /** 从服务端归档读回的封数与 UIDVALIDITY（换机补历史用） */
