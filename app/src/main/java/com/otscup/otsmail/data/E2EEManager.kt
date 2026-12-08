@@ -2,10 +2,13 @@ package com.otscup.otsmail.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import java.nio.charset.StandardCharsets
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.PublicKey
@@ -27,11 +30,86 @@ import org.json.JSONObject
 object E2EEManager {
 
     private const val PREFS_NAME = "otsmail_e2ee"
+    /** 私钥密文：`v1:<iv b64>:<ciphertext b64>`；旧版是明文 PKCS8 base64，读取时就地迁移。 */
     private const val KEY_PRIVATE = "e2ee_private_key"
     private const val KEY_PUBLIC = "e2ee_public_key"
+    private const val ENC_PREFIX = "v1:"
+    private const val KEYSTORE = "AndroidKeyStore"
+    private const val TAG_BITS = 128
+
+    @Volatile
+    private var cachedKey: SecretKey? = null
 
     private fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun keyAlias(context: Context): String = "${context.applicationContext.packageName}.e2ee"
+
+    /** 与草稿/发件箱同一套：Android Keystore 里的 AES-256/GCM，密钥不可导出。 */
+    @Synchronized
+    private fun keystoreKey(context: Context): SecretKey {
+        cachedKey?.let { return it }
+        val ks = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+        (ks.getEntry(keyAlias(context), null) as? KeyStore.SecretKeyEntry)?.secretKey?.let {
+            cachedKey = it
+            return it
+        }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                keyAlias(context),
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setUserAuthenticationRequired(false)
+                .build(),
+        )
+        return gen.generateKey().also { cachedKey = it }
+    }
+
+    private fun encryptPrivate(context: Context, plainB64: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, keystoreKey(context))
+        val body = cipher.doFinal(plainB64.toByteArray(StandardCharsets.UTF_8))
+        return ENC_PREFIX + Base64.getEncoder().encodeToString(cipher.iv) + ":" +
+            Base64.getEncoder().encodeToString(body)
+    }
+
+    private fun decryptPrivate(context: Context, stored: String): String? {
+        val payload = stored.removePrefix(ENC_PREFIX)
+        val parts = payload.split(':', limit = 2)
+        if (parts.size != 2) return null
+        return runCatching {
+            val iv = Base64.getDecoder().decode(parts[0])
+            val body = Base64.getDecoder().decode(parts[1])
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, keystoreKey(context), GCMParameterSpec(TAG_BITS, iv))
+            String(cipher.doFinal(body), StandardCharsets.UTF_8)
+        }.getOrNull()
+    }
+
+    /** 读私钥明文 base64：兼容旧版明文并用 Keystore 重新加密落盘。 */
+    private fun readPrivateB64(context: Context): String? {
+        val raw = prefs(context).getString(KEY_PRIVATE, "").orEmpty()
+        if (raw.isEmpty()) return null
+        if (!raw.startsWith(ENC_PREFIX)) {
+            // 旧版明文：迁移失败也不影响本次使用，下次读取会再试
+            val enc = runCatching { encryptPrivate(context, raw) }.getOrNull()
+            if (enc != null) prefs(context).edit().putString(KEY_PRIVATE, enc).apply()
+            return raw
+        }
+        return decryptPrivate(context, raw)
+    }
+
+    /** 私钥与公钥一次提交：中途进程被杀也不会出现「新公钥 + 旧私钥」的错配。 */
+    private fun savePrivateB64(context: Context, plainB64: String, pubB64: String? = null) {
+        val edit = prefs(context).edit()
+            .putString(KEY_PRIVATE, encryptPrivate(context, plainB64))
+        if (pubB64 != null) edit.putString(KEY_PUBLIC, pubB64)
+        edit.apply()
+    }
 
     /** 检查当前设备是否已初始化 E2EE 密钥对 */
     fun hasKeys(context: Context): Boolean {
@@ -56,10 +134,7 @@ object E2EEManager {
         val pubB64 = Base64.getEncoder().encodeToString(pair.public.encoded)
         val privB64 = Base64.getEncoder().encodeToString(pair.private.encoded)
 
-        prefs(context).edit()
-            .putString(KEY_PUBLIC, pubB64)
-            .putString(KEY_PRIVATE, privB64)
-            .apply()
+        savePrivateB64(context, privB64, pubB64)
 
         return pair
     }
@@ -74,8 +149,8 @@ object E2EEManager {
     }
 
     private fun getPrivateKey(context: Context): PrivateKey {
-        val privB64 = prefs(context).getString(KEY_PRIVATE, "") ?: ""
-        if (privB64.isEmpty()) throw IllegalStateException("E2EE 私钥未就绪")
+        val privB64 = readPrivateB64(context).orEmpty()
+        if (privB64.isEmpty()) throw IllegalStateException("E2EE 私钥未就绪或无法解密")
         val bytes = Base64.getDecoder().decode(privB64)
         val spec = PKCS8EncodedKeySpec(bytes)
         return KeyFactory.getInstance("RSA").generatePrivate(spec)
@@ -151,7 +226,7 @@ object E2EEManager {
      * 生成跨设备同步二维码载荷（通过用户设定的临时配对密码加密私钥）
      */
     fun generateSyncPayload(context: Context, pairingCode: String): String {
-        val privB64 = prefs(context).getString(KEY_PRIVATE, "").orEmpty()
+        val privB64 = readPrivateB64(context).orEmpty()
         val pubB64 = prefs(context).getString(KEY_PUBLIC, "").orEmpty()
         if (privB64.isEmpty()) return ""
 
@@ -191,10 +266,7 @@ object E2EEManager {
             val privBytes = cipher.doFinal(secBytes)
             val privB64 = String(privBytes, StandardCharsets.UTF_8)
 
-            prefs(context).edit()
-                .putString(KEY_PUBLIC, pubB64)
-                .putString(KEY_PRIVATE, privB64)
-                .apply()
+            savePrivateB64(context, privB64, pubB64)
             true
         }.getOrDefault(false)
     }
