@@ -67,6 +67,8 @@ import com.otscup.otsmail.R
 import com.otscup.otsmail.data.Api
 import com.otscup.otsmail.data.Outbox
 import com.otscup.otsmail.data.OtpVault
+import com.otscup.otsmail.data.ScheduledMail
+import com.otscup.otsmail.data.ScheduledSendStore
 import com.otscup.otsmail.data.Session
 import com.otscup.otsmail.data.ServerAddress
 import com.otscup.otsmail.data.SnoozeReminderStore
@@ -157,6 +159,8 @@ fun SettingsScreen(
     var deleteConfirm by remember { mutableStateOf(false) }
     /** >0 表示发件箱还有这么多封未发出：退出登录前必须让用户明确知道会被删除 */
     var logoutOutboxCount by remember { mutableStateOf(0) }
+    /** >0 表示还有这么多封等待发送的定时邮件，退出登录同样会被删除 */
+    var logoutScheduledCount by remember { mutableStateOf(0) }
     var logoutChecking by remember { mutableStateOf(false) }
 
     fun logoutNow() {
@@ -514,12 +518,21 @@ fun SettingsScreen(
                         if (!logoutChecking) {
                             logoutChecking = true
                             scope.launch {
-                                val pending = withContext(Dispatchers.IO) {
-                                    runCatching { Outbox.list(context).size }.getOrDefault(0)
+                                val (pending, scheduled) = withContext(Dispatchers.IO) {
+                                    val out = runCatching { Outbox.list(context).size }.getOrDefault(0)
+                                    val sch = runCatching {
+                                        ScheduledSendStore.list(context).count { it.status == ScheduledMail.STATUS_PENDING }
+                                    }.getOrDefault(0)
+                                    out to sch
                                 }
                                 logoutChecking = false
-                                // 有未发出的邮件：先弹确认，不能静默清空发件箱
-                                if (pending > 0) logoutOutboxCount = pending else logoutNow()
+                                // 有未发出的邮件/定时邮件：先弹确认，不能静默清空
+                                if (pending > 0 || scheduled > 0) {
+                                    logoutOutboxCount = pending
+                                    logoutScheduledCount = scheduled
+                                } else {
+                                    logoutNow()
+                                }
                             }
                         }
                     }.padding(horizontal = 16.dp),
@@ -889,13 +902,32 @@ fun SettingsScreen(
         }
     }
 
-    if (logoutOutboxCount > 0) {
+    if (logoutOutboxCount > 0 || logoutScheduledCount > 0) {
         AlertDialog(
-            onDismissRequest = { logoutOutboxCount = 0 },
-            title = { Text("发件箱还有未发出的邮件", style = t.title3, color = c.label) },
-            text = {
+            onDismissRequest = {
+                logoutOutboxCount = 0
+                logoutScheduledCount = 0
+            },
+            title = {
                 Text(
-                    "发件箱里还有 $logoutOutboxCount 封邮件没有发出。退出登录会删除这些邮件，且无法恢复。" +
+                    if (logoutOutboxCount > 0) "发件箱还有未发出的邮件" else "还有未发送的定时邮件",
+                    style = t.title3,
+                    color = c.label,
+                )
+            },
+            text = {
+                val outboxPart = if (logoutOutboxCount > 0) {
+                    "发件箱里还有 $logoutOutboxCount 封邮件没有发出。"
+                } else {
+                    ""
+                }
+                val scheduledPart = if (logoutScheduledCount > 0) {
+                    "还有 $logoutScheduledCount 封定时邮件尚未到发送时间。"
+                } else {
+                    ""
+                }
+                Text(
+                    outboxPart + scheduledPart + "退出登录会删除这些邮件，且无法恢复。" +
                         "建议先保持登录、联网等待发送完成后再退出。",
                     style = t.subhead, color = c.label2,
                 )
@@ -903,11 +935,15 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     logoutOutboxCount = 0
+                    logoutScheduledCount = 0
                     logoutNow()
                 }) { Text("仍然退出", color = c.red) }
             },
             dismissButton = {
-                TextButton(onClick = { logoutOutboxCount = 0 }) { Text("取消", color = c.label2) }
+                TextButton(onClick = {
+                    logoutOutboxCount = 0
+                    logoutScheduledCount = 0
+                }) { Text("取消", color = c.label2) }
             },
             containerColor = c.bgElevated,
         )

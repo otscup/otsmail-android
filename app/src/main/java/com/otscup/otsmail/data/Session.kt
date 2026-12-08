@@ -8,6 +8,7 @@ import android.util.Base64
 import android.util.Log
 import com.otscup.otsmail.push.PushDedupe
 import com.otscup.otsmail.push.PushSettings
+import com.otscup.otsmail.schedule.ScheduledSendScheduler
 import com.otscup.otsmail.schedule.SnoozeScheduler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -160,8 +161,18 @@ class Session(context: Context) {
         runCatching { ExtSync.clearLocalState(appContext) }
         // 后台周期同步/离线发件箱都属于上一个账号，退出后不再以旧身份排队
         runCatching { com.otscup.otsmail.push.ExtBackgroundSync.cancel(appContext) }
+        // IDLE 前台服务还握着上一账号的 IMAP 连接与授权码：不停止会继续以旧身份收信、
+        // 常驻通知也一直挂着；已经弹出的邮件通知同样不能再留在锁屏上
+        runCatching { com.otscup.otsmail.push.ExtIdleManager.stop(appContext) }
+        runCatching { androidx.core.app.NotificationManagerCompat.from(appContext).cancelAll() }
         runCatching { Outbox.clearAll(appContext) }
         runCatching { OutboxScheduler.cancel(appContext) }
+        // 定时发送队列同属上一个账号：退出后已无法再用新身份发出（identityMismatch），
+        // 留着只会在管理页把上一账号的收件人/主题/正文展示给下一个账号，闹钟也一并撤掉
+        runCatching {
+            ScheduledSendStore.list(appContext).forEach { ScheduledSendScheduler.cancel(appContext, it.id) }
+            ScheduledSendStore.clear(appContext)
+        }.onFailure { Log.w(TAG, "清理定时发送失败：${it.message}") }
         // 邮件附件预览缓存（cacheDir/att）属于上一会话；用户主动下载到「下载」目录的文件不动
         runCatching { java.io.File(appContext.cacheDir, "att").deleteRecursively() }
     }
