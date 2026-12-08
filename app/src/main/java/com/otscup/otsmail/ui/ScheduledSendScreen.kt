@@ -184,7 +184,8 @@ fun ScheduledSendScreen(onBack: () -> Unit, onToast: (String) -> Unit) {
         }
     }
 
-    fun saveAsDraft(m: ScheduledMail) {
+    /** 转草稿是否成功：失败时调用方不能删掉定时记录，否则这封邮件就彻底丢了。 */
+    fun saveAsDraft(m: ScheduledMail): Boolean {
         val draft = Draft(
             id = UUID.randomUUID().toString(),
             accountId = m.accountId,
@@ -204,7 +205,7 @@ fun ScheduledSendScreen(onBack: () -> Unit, onToast: (String) -> Unit) {
             attachmentsDropped = false,
             updatedAt = System.currentTimeMillis(),
         )
-        Drafts.save(ctx, draft)
+        return Drafts.save(ctx, draft) != null
     }
 
     Column(Modifier.fillMaxSize().background(c.bgGrouped).statusBarsPadding().navigationBarsPadding()) {
@@ -234,9 +235,14 @@ fun ScheduledSendScreen(onBack: () -> Unit, onToast: (String) -> Unit) {
                                 onReschedule = { editing = m },
                                 onCancel = {
                                     scope.launch {
-                                        withContext(Dispatchers.IO) {
-                                            saveAsDraft(m)
+                                        val saved = withContext(Dispatchers.IO) {
+                                            if (!saveAsDraft(m)) return@withContext false
                                             ScheduledSendStore.remove(ctx, m.id)
+                                            true
+                                        }
+                                        if (!saved) {
+                                            onToast("草稿保存失败，定时邮件已保留；请检查存储空间")
+                                            return@launch
                                         }
                                         ScheduledSendScheduler.cancel(ctx, m.id)
                                         ver += 1
@@ -264,9 +270,14 @@ fun ScheduledSendScreen(onBack: () -> Unit, onToast: (String) -> Unit) {
                                 },
                                 onDraft = {
                                     scope.launch {
-                                        withContext(Dispatchers.IO) {
-                                            saveAsDraft(m)
+                                        val saved = withContext(Dispatchers.IO) {
+                                            if (!saveAsDraft(m)) return@withContext false
                                             ScheduledSendStore.remove(ctx, m.id)
+                                            true
+                                        }
+                                        if (!saved) {
+                                            onToast("草稿保存失败，定时邮件已保留；请检查存储空间")
+                                            return@launch
                                         }
                                         ver += 1
                                         onToast("已转为草稿")

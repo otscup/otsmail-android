@@ -383,9 +383,14 @@ fun ComposeScreen(
             return false
         }
         val saved = withContext(Dispatchers.IO) { Drafts.save(ctx, draft) }
+        if (saved == null) {
+            // 存储满/加密失败：明确提示，不能让人以为草稿已经保住
+            restoreNote = "草稿保存失败，请检查设备存储空间；内容仍在当前页面"
+            return false
+        }
         draftIdState = saved.id
         onDraftId(saved.id)
-        if (saved.attachmentsDropped) restoreNote = "部分附件超过 2MB，未能完整保存"
+        if (saved.attachmentsDropped) restoreNote = "附件合计过大，未能随草稿保存，发送前请重新添加"
         return true
     }
 
@@ -415,7 +420,7 @@ fun ComposeScreen(
         attachments.clear()
         atts.forEach(attachments::add)
         picks = atts.map { it.optString("filename") }
-        restoreNote = if (d.attachmentsDropped) "部分附件超过 2MB，未能完整保存" else ""
+        restoreNote = if (d.attachmentsDropped) "附件合计过大，未能随草稿保存，发送前请重新添加" else ""
         touched = true
         offer = null
     }
@@ -886,7 +891,7 @@ fun ComposeScreen(
         queuedOk = false
         // 先落草稿再进撤销窗口：8 秒内进程被杀，重进还能从草稿接回来，不是静默丢失
         persistScope.launch {
-            persist(force = true)
+            val draftOk = persist(force = true)
             // 已经明确离线：不必等一次必然超时的请求，直接入队
             if (!Outbox.isNetworkAvailable(ctx)) {
                 touched = true
@@ -894,9 +899,9 @@ fun ComposeScreen(
                     queuedOk = true
                     draftSaved = false
                 } else {
-                    error = "存入发件箱失败，内容仍在草稿里"
+                    error = if (draftOk) "存入发件箱失败，内容仍在草稿里" else "存入发件箱失败，草稿也没能保存，请复制内容后重试"
                     sendFailed = true
-                    draftSaved = true
+                    draftSaved = draftOk
                 }
                 busy = false
                 return@launch

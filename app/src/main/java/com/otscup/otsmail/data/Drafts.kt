@@ -217,17 +217,18 @@ object Drafts {
         return list
     }
 
+    /** 返回 false 表示这次没写成（加密失败/磁盘满）；调用方必须提示，不能当成已保存。 */
     @Synchronized
-    private fun writeAll(ctx: Context, list: List<Draft>) {
+    private fun writeAll(ctx: Context, list: List<Draft>): Boolean {
         val arr = JSONArray()
         list.forEach { arr.put(it.toJson()) }
         val bytes = runCatching { encrypt(ctx, arr.toString()) }.getOrElse {
             Log.w(LOG_TAG, "encrypt drafts failed", it)
-            return
+            return false
         }
         val f = encFile(ctx)
         val tmp = File(f.parentFile, "$ENC_FILE.tmp")
-        runCatching {
+        return runCatching {
             tmp.writeBytes(bytes)
             if (!tmp.renameTo(f)) {
                 f.writeBytes(bytes)
@@ -235,7 +236,12 @@ object Drafts {
             }
             // 已经有密文了，旧明文副本没必要继续留
             legacyFile(ctx).delete()
-        }.onFailure { Log.w(LOG_TAG, "write drafts failed", it) }
+            true
+        }.getOrElse {
+            Log.w(LOG_TAG, "write drafts failed", it)
+            runCatching { tmp.delete() }
+            false
+        }
     }
 
     /** 某账号的草稿，最新在前。 */
@@ -267,8 +273,9 @@ object Drafts {
 
     /**
      * 保存/覆盖一份草稿。附件过大时逐条剥掉 content，并置 attachmentsDropped。
+     * 返回 null 表示落盘失败（加密/IO 错误）：调用方不能提示「已保存」或删除原定时邮件。
      */
-    fun save(ctx: Context, draft: Draft): Draft {
+    fun save(ctx: Context, draft: Draft): Draft? {
         val (json, dropped) = capAttachments(draft.attachmentsJson)
         val now = System.currentTimeMillis()
         val d = draft.copy(
@@ -288,8 +295,7 @@ object Drafts {
                 if (item.accountId == d.accountId) kept++
             }
         }
-        writeAll(ctx, trimmed)
-        return d
+        return if (writeAll(ctx, trimmed)) d else null
     }
 
     private fun capAttachments(raw: String): Pair<String, Boolean> {
