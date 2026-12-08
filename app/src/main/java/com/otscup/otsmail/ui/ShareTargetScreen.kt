@@ -46,9 +46,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.otscup.otsmail.data.Api
 import com.otscup.otsmail.data.ApiException
+import com.otscup.otsmail.data.ContentTooLargeException
 import com.otscup.otsmail.data.ShareFileInfo
 import com.otscup.otsmail.data.ShareLimits
 import com.otscup.otsmail.data.SharedPayload
+import com.otscup.otsmail.data.readContentBytesCapped
 import com.otscup.otsmail.ui.theme.OT
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -515,11 +517,13 @@ private fun resolveEntry(ctx: Context, raw: String, hintMime: String): SharedEnt
 private data class SharedBytes(val name: String, val mime: String, val bytes: ByteArray)
 
 private fun readSharedBytes(ctx: Context, entry: SharedEntry): SharedBytes {
-    // 先用查询到的大小挡掉明显超限的文件，避免整个读进内存
+    // 先用查询到的大小挡掉明显超限的文件；大小不可信时靠读取上限兜底，避免整个读进内存
     if (entry.size > Api.MAX_FILE_UPLOAD_BYTES) throw ShareFileTooLargeException("超过 25MB")
-    val bytes = ctx.contentResolver.openInputStream(Uri.parse(entry.uri))?.use { it.readBytes() }
-        ?: throw FileNotFoundException("无法打开文件")
-    if (bytes.size > Api.MAX_FILE_UPLOAD_BYTES) throw ShareFileTooLargeException("超过 25MB")
+    val bytes = try {
+        readContentBytesCapped(ctx, Uri.parse(entry.uri), Api.MAX_FILE_UPLOAD_BYTES)
+    } catch (e: ContentTooLargeException) {
+        throw ShareFileTooLargeException("超过 25MB")
+    }
     return SharedBytes(entry.name, entry.mime, bytes)
 }
 

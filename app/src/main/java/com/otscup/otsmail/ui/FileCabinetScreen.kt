@@ -94,7 +94,9 @@ import com.otscup.otsmail.data.AttachmentText
 import com.otscup.otsmail.data.AttachmentTooLarge
 import com.otscup.otsmail.data.AttachmentUnavailable
 import com.otscup.otsmail.data.Attachments
+import com.otscup.otsmail.data.ContentTooLargeException
 import com.otscup.otsmail.data.friendlyError
+import com.otscup.otsmail.data.readContentBytesCapped
 import com.otscup.otsmail.ui.theme.OT
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -1118,11 +1120,13 @@ private fun readShareable(ctx: Context, uri: Uri): ShareableBytes {
             if (si >= 0 && !cur.isNull(si)) size = cur.getLong(si)
         }
     }
-    // 先看元数据里的体积，避免把超大文件整个读进内存再判断
+    // 先看元数据里的体积；元数据不可信时靠读取上限兜底，避免整份读进内存
     if (size > Api.MAX_FILE_UPLOAD_BYTES) throw FileTooLargeException("超过 25MB")
-    val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-        ?: throw java.io.FileNotFoundException("无法打开文件")
-    if (bytes.size > Api.MAX_FILE_UPLOAD_BYTES) throw FileTooLargeException("超过 25MB")
+    val bytes = try {
+        readContentBytesCapped(ctx, uri, Api.MAX_FILE_UPLOAD_BYTES)
+    } catch (e: ContentTooLargeException) {
+        throw FileTooLargeException("超过 25MB")
+    }
     val mime = ctx.contentResolver.getType(uri).orEmpty().ifEmpty { "application/octet-stream" }
     return ShareableBytes(name.ifBlank { "未命名文件" }, mime, bytes)
 }

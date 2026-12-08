@@ -88,6 +88,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.otscup.otsmail.R
 import com.otscup.otsmail.data.AiConsent
 import com.otscup.otsmail.data.Api
+import com.otscup.otsmail.data.ContentTooLargeException
 import com.otscup.otsmail.data.Draft
 import com.otscup.otsmail.data.Drafts
 import com.otscup.otsmail.data.Outbox
@@ -101,6 +102,7 @@ import com.otscup.otsmail.data.ScheduledSendStore
 import com.otscup.otsmail.data.ScheduledSendTime
 import com.otscup.otsmail.data.Session
 import com.otscup.otsmail.data.friendlyError
+import com.otscup.otsmail.data.readContentBytesCapped
 import com.otscup.otsmail.schedule.ScheduledSendScheduler
 import com.otscup.otsmail.ui.theme.OT
 import kotlinx.coroutines.CoroutineScope
@@ -274,13 +276,9 @@ fun ComposeScreen(
             uris.forEach { uri ->
                 if (overLimit || slotLeft <= 0) return@forEach
                 try {
-                    // 读流和 base64 都在 IO 线程，避免大附件卡住写信页
-                    val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: throw java.io.FileNotFoundException("无法打开文件")
-                    if (bytes.size > 5 * 1024 * 1024) {
-                        oversize += 1
-                        return@forEach
-                    }
+                    // 读流和 base64 都在 IO 线程，避免大附件卡住写信页；
+                    // 边读边限长：provider 的 SIZE 不可信，不能先 readBytes() 再判断
+                    val bytes = readContentBytesCapped(ctx, uri, 5L * 1024 * 1024)
                     if (used + bytes.size > 10L * 1024 * 1024) {
                         overLimit = true
                         return@forEach
@@ -299,6 +297,8 @@ fun ComposeScreen(
                     )
                     used += bytes.size
                     slotLeft -= 1
+                } catch (e: ContentTooLargeException) {
+                    oversize += 1
                 } catch (e: SecurityException) {
                     unreadable += 1
                 } catch (e: java.io.FileNotFoundException) {
